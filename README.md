@@ -420,8 +420,9 @@ update the ConfigMap can also edit it from **Settings → General Configuration*
 |-----|-------------|
 | `multus.namespaceIsolation` | `"true"` when Multus runs with `namespaceIsolation: true`. The VM network dropdown then lists NADs from the VM's namespace plus the `multus.globalNamespaces`, one request per namespace (so it works for users who cannot list NADs cluster-wide, and Headlamp's allowed namespaces do not hide the global namespaces). Default `"false"`: NADs from all namespaces are listed (or, if the user cannot list them cluster-wide, the VM's namespace plus the global namespaces). |
 | `multus.globalNamespaces` | Comma-separated namespaces whose NADs VMs in any namespace may use: the Multus `globalNamespaces` setting. |
+| `metricsDisabled` | `"true"` hides all plugin metrics on this cluster: the VM metrics section, Overview top consumers, the VM Doctor Metrics and Querier tabs, system health and the metrics endpoint settings. Use it when metrics are provided elsewhere (e.g. Grafana) or not collected. |
 
-Both mirror the Multus configuration and only change what the form lists; Multus enforces them.
+The `multus.*` keys mirror the Multus configuration and only change what the form lists; Multus enforces them.
 NADs from another namespace are stored on the VM as `namespace/name`.
 
 ```yaml
