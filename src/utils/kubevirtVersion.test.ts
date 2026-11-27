@@ -1,5 +1,12 @@
 import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
-import { detectKubeVirtCapabilities } from './kubevirtVersion';
+import {
+  detectKubeVirtCapabilities,
+  getKubeVirtCapabilities,
+  redetectCapabilitiesIfClusterChanged,
+} from './kubevirtVersion';
+
+let cluster: string | null = 'site-a';
+vi.mock('./currentCluster', () => ({ currentCluster: () => cluster }));
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   ApiProxy: { request: vi.fn() },
@@ -35,8 +42,11 @@ const VM_SCHEMA = {
 };
 const SNAPSHOT_SCHEMA = { properties: { status: { properties: { sourceIndications: {} } } } };
 
-const forbidden = () => Promise.reject(new Error('403 Forbidden'));
-const notFound = () => Promise.reject(new Error('404 Not Found'));
+const httpError = (status: number, text: string) =>
+  Promise.reject(Object.assign(new Error(`${status} ${text}`), { status }));
+const forbidden = () => httpError(403, 'Forbidden');
+const notFound = () => httpError(404, 'Not Found');
+const badGateway = () => httpError(502, 'Bad Gateway');
 
 /** Answers requests by path; anything not listed is a 404. */
 function serve(routes: Record<string, () => Promise<unknown>>) {
@@ -51,6 +61,9 @@ const KUBEVIRTS = () =>
   Promise.resolve({ items: [{ status: { observedKubeVirtVersion: 'v1.9.1' } }] });
 
 describe('detectKubeVirtCapabilities', () => {
+  beforeEach(() => {
+    cluster = 'site-a';
+  });
   afterEach(() => request.mockReset());
 
   it('detects features from OpenAPI v3 when CRDs are not readable (namespace-scoped user)', async () => {
@@ -122,6 +135,94 @@ describe('detectKubeVirtCapabilities', () => {
 
     expect(caps.features.containerPath).toBe(true);
     expect(caps.features.passtBinding).toBe(true);
+  });
+
+  it('waits while the cluster API is not answering yet (login race), then detects', async () => {
+    vi.useFakeTimers();
+    try {
+      const openApi = () =>
+        Promise.resolve({
+          components: { schemas: { 'io.kubevirt.v1.VirtualMachine': VM_SCHEMA } },
+        });
+      serve({ '/apis/kubevirt.io': badGateway, '/openapi/v3/apis/kubevirt.io/v1': badGateway });
+
+      const pending = detectKubeVirtCapabilities();
+      await vi.advanceTimersByTimeAsync(0);
+      // The token is in place now: the cluster answers
+      serve({ '/apis/kubevirt.io': discovery('v1'), '/openapi/v3/apis/kubevirt.io/v1': openApi });
+      await vi.advanceTimersByTimeAsync(5000);
+      const caps = await pending;
+
+      expect(caps.features.containerPath).toBe(true);
+      expect(caps.level).toBe('1.8+');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries when only some requests fail (502 on the OpenAPI document)', async () => {
+    vi.useFakeTimers();
+    try {
+      const openApi = () =>
+        Promise.resolve({
+          components: { schemas: { 'io.kubevirt.v1.VirtualMachine': VM_SCHEMA } },
+        });
+      serve({
+        '/apis/kubevirt.io': discovery('v1'),
+        '/openapi/v3/apis/kubevirt.io/v1': badGateway,
+      });
+
+      const pending = detectKubeVirtCapabilities();
+      await vi.advanceTimersByTimeAsync(0);
+      serve({ '/apis/kubevirt.io': discovery('v1'), '/openapi/v3/apis/kubevirt.io/v1': openApi });
+      await vi.advanceTimersByTimeAsync(5000);
+      const caps = await pending;
+
+      expect(caps.features.containerPath).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops retrying when the user switches cluster while it waits', async () => {
+    vi.useFakeTimers();
+    try {
+      const openApi = () =>
+        Promise.resolve({
+          components: { schemas: { 'io.kubevirt.v1.VirtualMachine': VM_SCHEMA } },
+        });
+      // site-a is not answering yet: its detection waits to retry
+      serve({ '/apis/kubevirt.io': badGateway, '/openapi/v3/apis/kubevirt.io/v1': badGateway });
+      const siteA = detectKubeVirtCapabilities();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The user switches to site-b, which answers (no containerPath there)
+      cluster = 'site-b';
+      serve({ '/apis/kubevirt.io': discovery('v1'), '/openapi/v3/apis/kubevirt.io/v1': notFound });
+      redetectCapabilitiesIfClusterChanged();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getKubeVirtCapabilities().resolved).toBe(true);
+
+      // site-a's retry is due: it must not send requests or overwrite site-b's result
+      serve({ '/apis/kubevirt.io': discovery('v1'), '/openapi/v3/apis/kubevirt.io/v1': openApi });
+      request.mockClear();
+      await vi.advanceTimersByTimeAsync(60000);
+      await siteA;
+
+      expect(request).not.toHaveBeenCalled();
+      expect(getKubeVirtCapabilities().features.containerPath).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not wait when KubeVirt is not installed (404)', async () => {
+    serve({});
+
+    const caps = await detectKubeVirtCapabilities();
+
+    expect(caps.features.containerPath).toBe(false);
+    expect(caps.level).toBe('unknown');
   });
 
   it('does not read the CRD of an API group the cluster does not serve', async () => {
