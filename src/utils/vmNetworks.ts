@@ -1,0 +1,141 @@
+/**
+ * VM network interfaces as the VM form shows and edits them.
+ *
+ * KubeVirt pairs `domain.devices.interfaces[]` and `networks[]` by name (not by position), and an
+ * interface can carry much more than the form shows: binding plugins (`binding: {name}`, e.g.
+ * OVS/vhost-user), SR-IOV, macvtap, PCI address, boot order, ports, DHCP options, state, ACPI index.
+ * The form therefore edits the VM's own objects in place: it changes only the fields the user
+ * touched and keeps everything else.
+ */
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Obj = Record<string, any>;
+
+/** Bindings the form can set. Anything else is kept as it is and shown by name. */
+export type EditableBinding = 'masquerade' | 'bridge' | 'passt';
+
+export interface NetworkInterface {
+  name: string;
+  type: 'pod' | 'nad';
+  /** Editable binding, or 'other' for one the form cannot set (shown with `bindingLabel`). */
+  binding: EditableBinding | 'other';
+  /** Human-readable binding, e.g. "bridge", "ovs (binding plugin)", "sriov". */
+  bindingLabel: string;
+  nadName?: string;
+  model?: string;
+  macAddress?: string;
+  showAdvanced?: boolean;
+  /** The VM's interface and network objects this entry was read from (undefined when added). */
+  raw?: Obj;
+  rawNetwork?: Obj;
+}
+
+/** Keys of an interface that select its binding (exactly one is set). */
+const BINDING_KEYS = [
+  'masquerade',
+  'bridge',
+  'passtBinding',
+  'binding',
+  'sriov',
+  'macvtap',
+  'slirp',
+];
+const EDITABLE_KEY: Record<EditableBinding, string> = {
+  masquerade: 'masquerade',
+  bridge: 'bridge',
+  passt: 'passtBinding',
+};
+
+/** The binding of a KubeVirt interface object. */
+export function detectBinding(iface: Obj | undefined): {
+  binding: NetworkInterface['binding'];
+  label: string;
+} {
+  if (!iface) return { binding: 'masquerade', label: 'masquerade' };
+  if (iface.masquerade !== undefined) return { binding: 'masquerade', label: 'masquerade' };
+  if (iface.bridge !== undefined) return { binding: 'bridge', label: 'bridge' };
+  if (iface.passtBinding !== undefined) return { binding: 'passt', label: 'passt' };
+  if (iface.binding?.name)
+    return { binding: 'other', label: `${iface.binding.name} (binding plugin)` };
+  for (const key of ['sriov', 'macvtap', 'slirp']) {
+    if (iface[key] !== undefined) return { binding: 'other', label: key };
+  }
+  // No binding key: KubeVirt defaults to bridge for pod networks in older versions; show as such
+  return { binding: 'other', label: 'default' };
+}
+
+/** Read the VM's interfaces, each with the network of the same name. */
+export function readInterfaces(templateSpec: Obj | undefined): NetworkInterface[] {
+  const interfaces: Obj[] = templateSpec?.domain?.devices?.interfaces || [];
+  const networks: Obj[] = templateSpec?.networks || [];
+  return interfaces.map((iface, idx) => {
+    const network = networks.find(n => n?.name === iface?.name);
+    const { binding, label } = detectBinding(iface);
+    return {
+      name: iface?.name || `net-${idx}`,
+      type: network?.pod ? 'pod' : 'nad',
+      binding,
+      bindingLabel: label,
+      nadName: network?.multus?.networkName,
+      model: iface?.model,
+      macAddress: iface?.macAddress,
+      showAdvanced: false,
+      raw: iface,
+      rawNetwork: network,
+    };
+  });
+}
+
+/** The interface object for an entry: the VM's own object with only the edited fields changed. */
+export function buildInterface(entry: NetworkInterface): Obj {
+  const out: Obj = { ...(entry.raw || {}) };
+  out.name = entry.name;
+  if (entry.model) out.model = entry.model;
+  else if (!entry.raw) out.model = 'virtio';
+  if (entry.macAddress) out.macAddress = entry.macAddress;
+  else delete out.macAddress;
+
+  // Replace the binding only when the user picked a different editable one (or for a new entry)
+  const current = detectBinding(entry.raw);
+  const changed = !entry.raw || (entry.binding !== 'other' && entry.binding !== current.binding);
+  if (changed && entry.binding !== 'other') {
+    for (const key of BINDING_KEYS) delete out[key];
+    out[EDITABLE_KEY[entry.binding]] = {};
+  }
+  return out;
+}
+
+/** The network object for an entry: the VM's own object with only the edited fields changed. */
+export function buildNetwork(entry: NetworkInterface): Obj {
+  const out: Obj = { ...(entry.rawNetwork || {}) };
+  out.name = entry.name;
+  if (entry.type === 'pod') {
+    delete out.multus;
+    out.pod = entry.rawNetwork?.pod || {};
+  } else {
+    delete out.pod;
+    out.multus = { ...(entry.rawNetwork?.multus || {}), networkName: entry.nadName };
+  }
+  return out;
+}
+
+/**
+ * Interfaces and networks for the edited entries. Networks of the VM that belong to no
+ * interface in the form (which KubeVirt would reject anyway) are kept, unless their interface
+ * was removed in the form.
+ */
+export function buildInterfacesAndNetworks(
+  entries: NetworkInterface[],
+  templateSpec: Obj | undefined
+): { interfaces: Obj[]; networks: Obj[] } {
+  const interfaces = entries.map(buildInterface);
+  const networks = entries.map(buildNetwork);
+  const formInterfaceNames = new Set(
+    ((templateSpec?.domain?.devices?.interfaces || []) as Obj[]).map(i => i?.name)
+  );
+  const used = new Set(networks.map(n => n.name));
+  for (const n of (templateSpec?.networks || []) as Obj[]) {
+    if (!used.has(n?.name) && !formInterfaceNames.has(n?.name)) networks.push(n);
+  }
+  return { interfaces, networks };
+}
