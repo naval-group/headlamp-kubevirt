@@ -56,10 +56,9 @@ import { TOOLTIPS } from '../../utils/tooltips';
 import {
   getGuestMemory,
   hugepagesMemoryError,
-  memoryLimitError,
-  memoryRequestError,
   MemoryUnit,
   toFormMemory,
+  vmMemoryError,
   withGuestMemory,
 } from '../../utils/vmMemory';
 import DataSource from '../BootableVolumes/DataSource';
@@ -693,10 +692,8 @@ export default function VMFormFull({
   const isUefi = firmwareType === 'uefi';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
   const memoryHugepagesError = hugepagesMemoryError(guestMemory, hugepages);
-  const memoryError =
-    memoryHugepagesError ||
-    memoryLimitError(resource.spec?.template?.spec?.domain) ||
-    memoryRequestError(resource.spec?.template?.spec?.domain);
+  // Same check as the dialog's Save (validateVM), so what the form shows is what blocks saving
+  const memoryError = vmMemoryError(resource.spec?.template?.spec?.domain);
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
   // Performance
