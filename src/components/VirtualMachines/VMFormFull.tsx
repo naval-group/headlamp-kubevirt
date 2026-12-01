@@ -221,6 +221,9 @@ export default function VMFormFull({
   // name changes, the matching volume and disk entries are always present and
   // correctly named — regardless of the order the user fills in the form.
   React.useEffect(() => {
+    // Editing an existing VM: its DataVolumes already exist under their current names, so the
+    // boot volume must not be renamed or re-added (that would clone a new OS disk on save)
+    if (editMode) return;
     const dvts = resource.spec?.dataVolumeTemplates;
     if (!dvts?.length) return;
 
@@ -244,6 +247,35 @@ export default function VMFormFull({
     const hasCorrectDisk = disks.some((d: KubeResourceBuilder) => d.name === expectedBootName);
 
     if (!dvtNeedsRename && hasCorrectVolume && hasCorrectDisk) return;
+
+    // A volume already uses the boot DVT under its current name (e.g. a VM copied with "Launch
+    // more like this"): rename the DVT and point that volume at the new name; keep its disk
+    const referencing = volumes.findIndex(
+      (v: KubeResourceBuilder) => currentDvtName && v.dataVolume?.name === currentDvtName
+    );
+    if (referencing !== -1 && dvtNeedsRename) {
+      const renamedDvts = [...dvts];
+      renamedDvts[bootDvtIndex] = {
+        ...dvts[bootDvtIndex],
+        metadata: { ...dvts[bootDvtIndex].metadata, name: expectedBootName },
+      };
+      const renamedVolumes = volumes.map((v: KubeResourceBuilder, i: number) =>
+        i === referencing ? { ...v, dataVolume: { ...v.dataVolume, name: expectedBootName } } : v
+      );
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          dataVolumeTemplates: renamedDvts,
+          template: {
+            ...resource.spec?.template,
+            spec: { ...resource.spec?.template?.spec, volumes: renamedVolumes },
+          },
+        },
+      });
+      return;
+    }
+    if (referencing !== -1) return;
 
     // Remove any stale boot-volume entries
     const filteredVolumes = volumes.filter(
