@@ -22,6 +22,7 @@ import {
 import { useSnackbar } from 'notistack';
 import React, { useState } from 'react';
 import { KubeListResponse } from '../../types';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 import CatalogButton from './CatalogButton';
 import { CRON_PRESETS, parseCronExpression } from './cronUtils';
 import ImageCatalogPicker, { CatalogSelection } from './ImageCatalogPicker';
@@ -97,17 +98,6 @@ export default function CreateDataImportCron({ onClose }: CreateDataImportCronPr
       setStorageSizeUnit(sizeMatch[2] as 'Gi' | 'Mi' | 'Ti');
     }
   };
-
-  // Fetch available namespaces
-  const [namespaces, setNamespaces] = useState<string[]>([]);
-  React.useEffect(() => {
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        const nsList = response?.items?.map(ns => ns.metadata.name) || [];
-        setNamespaces(nsList);
-      })
-      .catch(err => console.error('Failed to fetch namespaces:', err));
-  }, []);
 
   // Fetch available storage classes
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
@@ -334,15 +324,12 @@ export default function CreateDataImportCron({ onClose }: CreateDataImportCronPr
                     >
                       Namespace *
                     </Typography>
-                    <Autocomplete
-                      fullWidth
+                    <NamespaceAutocomplete
                       size="small"
-                      options={namespaces}
+                      label=""
+                      placeholder="Select or type a namespace..."
                       value={namespace}
-                      onChange={(_, newValue) => setNamespace(newValue || 'default')}
-                      renderInput={params => (
-                        <TextField {...params} placeholder="Select namespace..." />
-                      )}
+                      onChange={ns => setNamespace(ns || 'default')}
                     />
                   </Grid>
 

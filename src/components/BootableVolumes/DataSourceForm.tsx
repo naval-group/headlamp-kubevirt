@@ -25,6 +25,7 @@ import useResourceEditor from '../../hooks/useResourceEditor';
 import { KubeListResponse } from '../../types';
 import FormSection from '../common/FormSection';
 import MandatoryTextField, { mandatoryFieldSx } from '../common/MandatoryTextField';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 import DataSource from './DataSource';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -64,28 +65,11 @@ export default function DataSourceForm({
   const sourceNamespace = resource.spec?.source?.[sourceType]?.namespace || namespace;
 
   // Fetch available resources
-  const [namespaces, setNamespaces] = useState<string[]>(['default']);
   const [pvcs, setPvcs] = useState<string[]>([]);
   const [snapshots, setSnapshots] = useState<string[]>([]);
 
   // Fetch DataSources for reference
   const { items: dataSources } = DataSource.useList();
-
-  React.useEffect(() => {
-    let cancelled = false;
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        if (cancelled) return;
-        const nsList = response?.items?.map(ns => ns.metadata.name) || ['default'];
-        setNamespaces(nsList);
-      })
-      .catch(err => {
-        if (!cancelled) console.error('Failed to fetch namespaces:', err);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   // Fetch PVCs for source namespace
   React.useEffect(() => {
@@ -169,27 +153,21 @@ export default function DataSourceForm({
           sx={{ mb: 2 }}
         />
 
-        <Autocomplete
-          fullWidth
-          options={namespaces}
+        <NamespaceAutocomplete
           value={namespace}
-          onChange={(_, newValue) => updateMetadata('namespace', newValue || 'default')}
+          onChange={ns => updateMetadata('namespace', ns || 'default')}
           disabled={editMode}
-          renderInput={params => (
-            <TextField
-              {...params}
-              label="Namespace"
-              required
-              helperText={
-                showErrors && !namespace
-                  ? 'Namespace is required'
-                  : editMode
-                  ? 'Namespace cannot be changed'
-                  : 'Namespace for the DataSource'
-              }
-              sx={showErrors && !namespace ? mandatoryFieldSx : undefined}
-            />
-          )}
+          required
+          error={showErrors && !namespace}
+          helperText={
+            showErrors && !namespace
+              ? 'Namespace is required'
+              : editMode
+              ? 'Namespace cannot be changed'
+              : 'Namespace for the DataSource'
+          }
+          textFieldSx={showErrors && !namespace ? mandatoryFieldSx : undefined}
+          sx={{ mb: 2 }}
         />
       </FormSection>
 
@@ -221,12 +199,11 @@ export default function DataSourceForm({
               Reference an existing PVC as the source for this DataSource
             </Typography>
 
-            <Autocomplete
-              fullWidth
-              options={namespaces}
+            <NamespaceAutocomplete
+              label="Source Namespace"
+              required
               value={sourceNamespace}
-              onChange={(_, newValue) => updateSource('pvc', sourceName, newValue || namespace)}
-              renderInput={params => <TextField {...params} label="Source Namespace" required />}
+              onChange={ns => updateSource('pvc', sourceName, ns || namespace)}
               sx={{ mb: 2 }}
             />
 
@@ -248,14 +225,11 @@ export default function DataSourceForm({
               Reference an existing VolumeSnapshot as the source for this DataSource
             </Typography>
 
-            <Autocomplete
-              fullWidth
-              options={namespaces}
+            <NamespaceAutocomplete
+              label="Source Namespace"
+              required
               value={sourceNamespace}
-              onChange={(_, newValue) =>
-                updateSource('snapshot', sourceName, newValue || namespace)
-              }
-              renderInput={params => <TextField {...params} label="Source Namespace" required />}
+              onChange={ns => updateSource('snapshot', sourceName, ns || namespace)}
               sx={{ mb: 2 }}
             />
 
