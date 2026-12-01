@@ -43,12 +43,12 @@ import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
+import { parseQuantity } from '../../utils/quantity';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
   getGuestMemory,
   hugepagesMemoryError,
   MemoryUnit,
-  quantityToBytes,
   toFormMemory,
   vmMemoryError,
   withGuestMemory,
@@ -1319,7 +1319,7 @@ export default function VMFormFull({
   // shown exactly in the new unit (e.g. 1536 MiB in GiB, or 4G) empties the box for a new value.
   const handleMemoryUnitChange = (unit: MemoryUnit) => {
     setMemoryUnitDraft(unit);
-    const bytes = quantityToBytes(guestMemory);
+    const bytes = parseQuantity(guestMemory);
     const size = unit === 'Gi' ? 2 ** 30 : 2 ** 20;
     if (bytes && bytes % size === 0) {
       const value = String(bytes / size);
