@@ -115,7 +115,7 @@ export function memoryRequestError(domain: DomainMemorySpec | undefined): string
 /** Why the VM's memory settings cannot be saved, or null when they can. */
 export function vmMemoryError(domain: DomainMemorySpec | undefined): string | null {
   return (
-    hugepagesMemoryError(domain?.memory?.guest, domain?.memory?.hugepages?.pageSize) ||
+    hugepagesMemoryError(getGuestMemory(domain), domain?.memory?.hugepages?.pageSize) ||
     memoryLimitError(domain) ||
     memoryRequestError(domain)
   );

@@ -186,3 +186,14 @@ describe('memoryRequestError', () => {
     ).toBeNull();
   });
 });
+
+describe('vmMemoryError', () => {
+  it('checks hugepages against the memory of older VMs sized by requests.memory', () => {
+    expect(
+      vmMemoryError({
+        memory: { hugepages: { pageSize: '1Gi' } },
+        resources: { requests: { memory: '1536Mi' } },
+      })
+    ).toMatch(/multiple of the hugepage size/);
+  });
+});
