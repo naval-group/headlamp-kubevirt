@@ -1,0 +1,46 @@
+import '@testing-library/jest-dom/vitest';
+import { render, screen } from '@testing-library/react';
+import React from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import VMFormFull from './VMFormFull';
+
+vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
+  ApiProxy: { request: vi.fn().mockResolvedValue({ items: [] }) },
+  K8s: { useCluster: () => 'site-a' },
+}));
+vi.mock('../BootableVolumes/DataSource', () => ({ default: { useList: () => ({ items: [] }) } }));
+vi.mock('../InstanceTypes/VirtualMachineClusterInstanceType', () => ({
+  default: { useList: () => ({ items: [] }) },
+}));
+vi.mock('../../kubevirt/KubeVirt', () => ({ default: { useList: () => ({ items: [] }) } }));
+vi.mock('../NetworkAttachmentDefinitions/NetworkAttachmentDefinition', () => ({
+  default: { useList: () => ({ items: [] }) },
+}));
+vi.mock('../../hooks/useFeatureGate', () => ({ default: () => false }));
+
+// Renders the whole VM form, which is slow on a busy machine
+describe('VMFormFull user data', { timeout: 15000 }, () => {
+  it('shows cloud-config on a ConfigDrive volume as cloud-init, not Ignition', () => {
+    const vm = {
+      apiVersion: 'kubevirt.io/v1',
+      kind: 'VirtualMachine',
+      metadata: { name: 'vm-a', namespace: 'tenant-a' },
+      spec: {
+        template: {
+          spec: {
+            domain: { devices: { disks: [{ name: 'cd', disk: { bus: 'virtio' } }] } },
+            volumes: [
+              { name: 'cd', cloudInitConfigDrive: { userData: '#cloud-config\nhostname: vm-a\n' } },
+            ],
+          },
+        },
+      },
+    };
+    render(<VMFormFull resource={vm} onChange={() => {}} editMode />);
+    expect(screen.getByDisplayValue(/hostname: vm-a/)).toBeInTheDocument();
+    const checked = document.querySelector(
+      'input[type="radio"][value="cloudInit"]'
+    ) as HTMLInputElement;
+    expect(checked.checked).toBe(true);
+  });
+});
