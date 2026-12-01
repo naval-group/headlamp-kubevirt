@@ -43,15 +43,22 @@ function errorStatus(err: unknown): number | undefined {
   return (err as { status?: number })?.status;
 }
 
-/** Namespace KubeVirt is installed in, falling back to "kubevirt". */
+/**
+ * Namespace KubeVirt is installed in, falling back to "kubevirt" when the KubeVirt CR cannot be
+ * read (403, or not found). Other errors (e.g. 502 right after login) are thrown: guessing
+ * "kubevirt" there could read or write the wrong namespace on clusters that install KubeVirt
+ * elsewhere.
+ */
 export async function getKubeVirtNamespace(): Promise<string> {
   try {
     const resp = (await ApiProxy.request('/apis/kubevirt.io/v1/kubevirts')) as {
       items?: Array<{ metadata?: { namespace?: string } }>;
     };
     return resp?.items?.[0]?.metadata?.namespace || DEFAULT_KUBEVIRT_NAMESPACE;
-  } catch {
-    return DEFAULT_KUBEVIRT_NAMESPACE;
+  } catch (err) {
+    const status = errorStatus(err);
+    if (status === 403 || status === 404) return DEFAULT_KUBEVIRT_NAMESPACE;
+    throw err;
   }
 }
 
@@ -61,7 +68,12 @@ function configMapPath(namespace: string): string {
 
 /** Read the cluster-wide plugin config. A missing ConfigMap is not an error (empty config). */
 export async function readClusterConfig(): Promise<Omit<ClusterConfigState, 'loaded'>> {
-  const namespace = await getKubeVirtNamespace();
+  let namespace = DEFAULT_KUBEVIRT_NAMESPACE;
+  try {
+    namespace = await getKubeVirtNamespace();
+  } catch (err) {
+    return { data: {}, namespace, error: err instanceof Error ? err.message : String(err) };
+  }
   try {
     const cm = (await ApiProxy.request(configMapPath(namespace))) as {
       data?: ClusterConfigData;

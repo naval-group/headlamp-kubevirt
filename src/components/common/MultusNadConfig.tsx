@@ -131,7 +131,7 @@ export default function MultusNadConfig() {
           variant="contained"
           size="small"
           onClick={handleSave}
-          disabled={!config.loaded || saving || !dirty}
+          disabled={!config.loaded || !!config.error || saving || !dirty}
           sx={{ mt: 0.5 }}
         >
           Save
