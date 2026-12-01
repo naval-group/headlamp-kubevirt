@@ -1341,9 +1341,18 @@ export default function VMFormFull({
     }
   };
 
-  // The domain as it was when the form opened: withGuestMemory decides which memory request and
-  // limit follow the guest memory from it, not from the half-edited value
-  const initialDomainRef = React.useRef(resource.spec?.template?.spec?.domain);
+  // The domain as loaded (before this edit): withGuestMemory decides which memory request and
+  // limit follow the guest memory from it, not from the half-edited value. Taken again when a
+  // different VM or a newer copy arrives: the edit dialog can first render the VM it showed
+  // last and only then switch to the one being edited.
+  const loadedKey = `${resource.metadata?.uid ?? ''}/${resource.metadata?.resourceVersion ?? ''}`;
+  const initialDomainRef = React.useRef({
+    key: loadedKey,
+    domain: resource.spec?.template?.spec?.domain,
+  });
+  if (initialDomainRef.current.key !== loadedKey) {
+    initialDomainRef.current = { key: loadedKey, domain: resource.spec?.template?.spec?.domain };
+  }
   // Text in the memory box while it is being edited. The spec only takes whole numbers above 0,
   // so without this the box could not be emptied to type a new value (2 -> "" -> 3 became 23).
   const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
@@ -1355,7 +1364,7 @@ export default function VMFormFull({
       const domain = withGuestMemory(
         resource.spec?.template?.spec?.domain || {},
         `${amount}${unit}`,
-        initialDomainRef.current
+        initialDomainRef.current.domain
       );
       onChange({
         ...resource,

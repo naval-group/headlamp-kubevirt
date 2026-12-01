@@ -21,18 +21,25 @@ vi.mock('../../hooks/useFeatureGate', () => ({ default: () => false }));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Resource = Record<string, any>;
 
-const vm = (domain: Resource): Resource => ({
+const vm = (domain: Resource, name = 'mem-test'): Resource => ({
   apiVersion: 'kubevirt.io/v1',
   kind: 'VirtualMachine',
-  metadata: { name: 'mem-test', namespace: 'tenant-a' },
+  metadata: { name, namespace: 'tenant-a', uid: `uid-${name}`, resourceVersion: '1' },
   spec: { runStrategy: 'Halted', template: { spec: { domain } } },
 });
 
-/** Renders the form with its own state, like CreateResourceDialog; returns the latest spec. */
-function renderForm(initial: Resource) {
-  const latest = { current: initial };
+/**
+ * Renders the form with its own state, like CreateResourceDialog; returns the latest spec.
+ * With `then`, the form first gets `initial` and is then switched to `then`, as the edit dialog
+ * does when it opens on another VM than the one it showed last.
+ */
+function renderForm(initial: Resource, then?: Resource) {
+  const latest = { current: then ?? initial };
   function Harness() {
     const [resource, setResource] = useState(initial);
+    React.useEffect(() => {
+      if (then) setResource(then);
+    }, []);
     return (
       <VMFormFull
         resource={resource}
@@ -83,5 +90,24 @@ describe('VMFormFull memory box', () => {
       limits: { memory: '3Gi' },
     });
     expect(screen.getByText(/Guest memory 4Gi is above the memory limit 3Gi/)).toBeInTheDocument();
+  });
+
+  it('uses the VM being edited, not the one the dialog showed before', () => {
+    const memC = vm(
+      { devices: {}, resources: { requests: { memory: '2Gi' }, limits: { memory: '3Gi' } } },
+      'mem-c'
+    );
+    const memB = vm(
+      { devices: {}, resources: { requests: { memory: '2Gi' }, limits: { memory: '2Gi' } } },
+      'mem-b'
+    );
+    const latest = renderForm(memC, memB);
+    fireEvent.change(memoryBox(), { target: { value: '4' } });
+
+    expect(latest.current.metadata.name).toBe('mem-b');
+    expect(latest.current.spec.template.spec.domain.resources).toEqual({
+      limits: { memory: '4Gi' },
+    });
+    expect(screen.queryByText(/above the memory limit/)).not.toBeInTheDocument();
   });
 });
