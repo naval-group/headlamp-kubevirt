@@ -216,6 +216,40 @@ describe('detectKubeVirtCapabilities', () => {
     }
   });
 
+  it('does not retry because of a failure from the cluster the user left', async () => {
+    vi.useFakeTimers();
+    try {
+      const openApi = () =>
+        Promise.resolve({
+          components: { schemas: { 'io.kubevirt.v1.VirtualMachine': VM_SCHEMA } },
+        });
+      // site-a: the OpenAPI request hangs, then fails with 502 after the switch
+      let failSiteA: () => void = () => {};
+      serve({
+        '/apis/kubevirt.io': discovery('v1'),
+        '/openapi/v3/apis/kubevirt.io/v1': () =>
+          new Promise((_, reject) => {
+            failSiteA = () => reject(Object.assign(new Error('502'), { status: 502 }));
+          }),
+      });
+      const siteA = detectKubeVirtCapabilities();
+      await vi.advanceTimersByTimeAsync(0);
+
+      cluster = 'site-b';
+      serve({ '/apis/kubevirt.io': discovery('v1'), '/openapi/v3/apis/kubevirt.io/v1': openApi });
+      const siteB = detectKubeVirtCapabilities();
+      failSiteA();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // site-b answers at once, without waiting 5s for a retry
+      expect(getKubeVirtCapabilities().resolved).toBe(true);
+      expect((await siteB).features.containerPath).toBe(true);
+      await siteA;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not wait when KubeVirt is not installed (404)', async () => {
     serve({});
 

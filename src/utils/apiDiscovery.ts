@@ -6,7 +6,7 @@ import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
  *
  * Uses API discovery, which every authenticated user may read (system:discovery), so the
  * answer does not depend on the user's RBAC, unlike reading the CRD, which needs
- * cluster-scoped access to customresourcedefinitions.
+ * cluster-scoped access to customresourcedefinitions. Only a 404 counts as not served.
  */
 export async function isApiResourceServed(
   groupVersion: string,
@@ -17,7 +17,9 @@ export async function isApiResourceServed(
       resources?: Array<{ name?: string }>;
     };
     return !!list?.resources?.some(r => r.name === resource);
-  } catch {
-    return false;
+  } catch (err) {
+    // 404: the group/version is not served. Anything else (e.g. 502 right after login, network
+    // error) does not tell us it is missing: assume it is served, the page shows its own errors.
+    return (err as { status?: number })?.status !== 404;
   }
 }

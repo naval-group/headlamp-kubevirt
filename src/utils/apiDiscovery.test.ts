@@ -27,10 +27,17 @@ describe('isApiResourceServed', () => {
     ).resolves.toBe(false);
   });
 
-  it('is false when the group version is not served', async () => {
-    request.mockRejectedValue(new Error('404 page not found'));
+  it('is false when the group version is not served (404)', async () => {
+    request.mockRejectedValue(Object.assign(new Error('404 page not found'), { status: 404 }));
     await expect(
       isApiResourceServed('k8s.cni.cncf.io/v1', 'network-attachment-definitions')
     ).resolves.toBe(false);
+  });
+
+  it('assumes it is served when discovery fails for another reason (e.g. 502 after login)', async () => {
+    request.mockRejectedValue(Object.assign(new Error('502 Bad Gateway'), { status: 502 }));
+    await expect(
+      isApiResourceServed('k8s.cni.cncf.io/v1', 'network-attachment-definitions')
+    ).resolves.toBe(true);
   });
 });

@@ -53,21 +53,30 @@ function notify() {
 // ── Helpers ───────────────────────────────────────────────────────────
 
 /**
- * Set when a detection request failed in a way that may go away by itself: no answer, 401 or
- * 5xx. Right after login, Headlamp can send requests before the user's token is in place and
- * they fail with 502; a feature must not be reported as missing because of that.
- * 403 and 404 are real answers (not allowed / not served).
+ * Requests made by one detection run. `transientFailure` is set when a request failed in a way
+ * that may go away by itself: no answer, 401 or 5xx. Right after login, Headlamp can send
+ * requests before the user's token is in place and they fail with 502; a feature must not be
+ * reported as missing because of that. 403 and 404 are real answers (not allowed / not served).
+ * Each run has its own, so an older run (e.g. for the cluster the user left) cannot clear or set
+ * the flag of the current one.
  */
-let transientFailure = false;
+interface Requester {
+  (path: string): Promise<unknown>;
+  transientFailure: boolean;
+}
 
-async function request(path: string): Promise<unknown> {
-  try {
-    return await ApiProxy.request(path);
-  } catch (err) {
-    const status = (err as { status?: number })?.status;
-    if (status === undefined || status === 401 || status >= 500) transientFailure = true;
-    throw err;
-  }
+function makeRequester(): Requester {
+  const request = (async (path: string) => {
+    try {
+      return await ApiProxy.request(path);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === undefined || status === 401 || status >= 500) request.transientFailure = true;
+      throw err;
+    }
+  }) as Requester;
+  request.transientFailure = false;
+  return request;
 }
 
 function parseSemver(v: string): KubeVirtCapabilities['semver'] {
@@ -77,7 +86,7 @@ function parseSemver(v: string): KubeVirtCapabilities['semver'] {
 }
 
 /** Check if an API group exists. */
-async function probeApiGroup(group: string): Promise<boolean> {
+async function probeApiGroup(request: Requester, group: string): Promise<boolean> {
   try {
     await request(`/apis/${group}`);
     return true;
@@ -88,7 +97,7 @@ async function probeApiGroup(group: string): Promise<boolean> {
 
 // ── Detection ─────────────────────────────────────────────────────────
 
-async function detectVersion(): Promise<string> {
+async function detectVersion(request: Requester): Promise<string> {
   try {
     const resp = (await request('/apis/kubevirt.io/v1/kubevirts')) as {
       items?: Array<{ status?: { observedKubeVirtVersion?: string } }>;
@@ -122,7 +131,11 @@ type Schema = Record<string, unknown>;
  * Returns null when the group or kind is not served (no further probing needed), and
  * undefined when the OpenAPI document could not be read (caller falls back to the CRD).
  */
-async function fetchOpenApiSchema(group: string, kind: string): Promise<Schema | null | undefined> {
+async function fetchOpenApiSchema(
+  request: Requester,
+  group: string,
+  kind: string
+): Promise<Schema | null | undefined> {
   let version: string | undefined;
   try {
     const discovery = (await request(`/apis/${group}`)) as {
@@ -148,7 +161,11 @@ async function fetchOpenApiSchema(group: string, kind: string): Promise<Schema |
 }
 
 /** Fetch the OpenAPI schema from the CRD itself (needs read access to CRDs). */
-async function probeCrdField(crdName: string, fieldPath: string[]): Promise<boolean> {
+async function probeCrdField(
+  request: Requester,
+  crdName: string,
+  fieldPath: string[]
+): Promise<boolean> {
   try {
     const resp = (await request(
       `/apis/apiextensions.k8s.io/v1/customresourcedefinitions/${crdName}`
@@ -175,22 +192,22 @@ async function probeCrdField(crdName: string, fieldPath: string[]): Promise<bool
  * Probes for fields in a resource's schema. OpenAPI v3 first; the CRD only when the OpenAPI
  * document is unavailable. Schemas are fetched once per group/kind for all probes.
  */
-function makeSchemaProbe() {
+function makeSchemaProbe(request: Requester) {
   const schemas = new Map<string, Promise<Schema | null | undefined>>();
   return async (crdName: string, kind: string, fieldPath: string[]): Promise<boolean> => {
     const group = crdName.slice(crdName.indexOf('.') + 1);
     const key = `${group}/${kind}`;
-    if (!schemas.has(key)) schemas.set(key, fetchOpenApiSchema(group, kind));
+    if (!schemas.has(key)) schemas.set(key, fetchOpenApiSchema(request, group, kind));
     const schema = await schemas.get(key);
     if (schema === null) return false;
-    if (schema === undefined) return probeCrdField(crdName, fieldPath);
+    if (schema === undefined) return probeCrdField(request, crdName, fieldPath);
     return hasNestedKey(schema, fieldPath);
   };
 }
 
-async function detectFeatures(): Promise<KubeVirtCapabilities['features']> {
+async function detectFeatures(request: Requester): Promise<KubeVirtCapabilities['features']> {
   // Probe schemas and API groups in parallel — no noisy dry-run POSTs
-  const probeSchemaField = makeSchemaProbe();
+  const probeSchemaField = makeSchemaProbe(request);
   const [containerPath, rebootPolicy, passtBinding, vmBackup, vmPool, snapshotSourceIndications] =
     await Promise.all([
       // containerPath in VM volume spec (1.8+ marker)
@@ -242,8 +259,8 @@ async function detectFeatures(): Promise<KubeVirtCapabilities['features']> {
       ]),
 
       // API group probes
-      probeApiGroup('backup.kubevirt.io'),
-      probeApiGroup('pool.kubevirt.io'),
+      probeApiGroup(request, 'backup.kubevirt.io'),
+      probeApiGroup(request, 'pool.kubevirt.io'),
 
       // Snapshot source indications in VirtualMachineSnapshot CRD schema
       probeSchemaField('virtualmachinesnapshots.snapshot.kubevirt.io', 'VirtualMachineSnapshot', [
@@ -278,11 +295,11 @@ export function detectKubeVirtCapabilities(): Promise<KubeVirtCapabilities> {
 }
 
 async function runDetection(run: number, attempt: number): Promise<KubeVirtCapabilities> {
-  transientFailure = false;
-  const [version, features] = await Promise.all([detectVersion(), detectFeatures()]);
+  const request = makeRequester();
+  const [version, features] = await Promise.all([detectVersion(request), detectFeatures(request)]);
   // The user switched cluster while detecting: a newer detection owns the cache
   if (run !== detectionRun) return cached;
-  if (transientFailure && attempt < MAX_RETRIES) {
+  if (request.transientFailure && attempt < MAX_RETRIES) {
     console.debug(
       `[kubevirt] Cluster API not answering yet (attempt ${attempt + 1}/${MAX_RETRIES}), ` +
         `detecting capabilities again in 5s`
