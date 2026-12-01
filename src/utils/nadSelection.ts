@@ -108,3 +108,18 @@ export function buildNadOptions(
     return a.name.localeCompare(b.name);
   });
 }
+
+/**
+ * The option for a stored networkName. Compared after normalising, so `ns/name` for a NAD in the
+ * VM's own namespace finds the option stored as plain `name` (and the other way round).
+ */
+export function findNadOption(
+  options: NadOption[],
+  networkName: string | undefined,
+  vmNamespace: string
+): NadOption | null {
+  if (!networkName) return null;
+  const ref = parseNadRef(networkName, vmNamespace);
+  const value = toNadRef(ref.namespace, ref.name, vmNamespace);
+  return options.find(o => o.value === value) || null;
+}

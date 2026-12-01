@@ -5,7 +5,7 @@
  */
 
 import { Icon } from '@iconify/react';
-import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
+import { ApiProxy, K8s } from '@kinvolk/headlamp-plugin/lib';
 import {
   Accordion,
   AccordionDetails,
@@ -44,7 +44,12 @@ import { DVTStorageSpec } from '../../types';
 import { useClusterConfig } from '../../utils/clusterConfig';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
-import { buildNadOptions, nadListNamespaces, parseMultusConfig } from '../../utils/nadSelection';
+import {
+  buildNadOptions,
+  findNadOption,
+  nadListNamespaces,
+  parseMultusConfig,
+} from '../../utils/nadSelection';
 import { TOOLTIPS } from '../../utils/tooltips';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
@@ -787,7 +792,11 @@ export default function VMFormFull({
     () => parseMultusConfig(clusterConfig.data),
     [clusterConfig.data]
   );
-  const [nadListAllForbidden, setNadListAllForbidden] = useState(false);
+  // Cluster on which listing NADs in all namespaces was forbidden (per cluster: the user may be
+  // allowed on another one)
+  const cluster = K8s.useCluster();
+  const [nadListForbiddenCluster, setNadListForbiddenCluster] = useState<string | null>(null);
+  const nadListAllForbidden = !!cluster && nadListForbiddenCluster === cluster;
   const nadNamespaces = React.useMemo(
     () =>
       clusterConfig.loaded
@@ -798,10 +807,10 @@ export default function VMFormFull({
   const { items: networkAttachmentDefs, errors: nadListErrors } =
     NetworkAttachmentDefinition.useList(nadNamespaces ? { namespace: nadNamespaces } : {});
   React.useEffect(() => {
-    if (!nadNamespaces && nadListErrors?.some(e => e?.status === 403)) {
-      setNadListAllForbidden(true);
+    if (cluster && !nadNamespaces && nadListErrors?.some(e => e?.status === 403)) {
+      setNadListForbiddenCluster(cluster);
     }
-  }, [nadNamespaces, nadListErrors]);
+  }, [cluster, nadNamespaces, nadListErrors]);
   const nadOptions = React.useMemo(
     () =>
       buildNadOptions(
@@ -3355,7 +3364,7 @@ export default function VMFormFull({
                           option.namespace === namespace ? option.name : option.value
                         }
                         isOptionEqualToValue={(option, value) => option.value === value.value}
-                        value={nadOptions.find(o => o.value === iface.nadName) || null}
+                        value={findNadOption(nadOptions, iface.nadName, namespace)}
                         onChange={(_, option) =>
                           updateNetworkInterface(index, { nadName: option?.value || undefined })
                         }

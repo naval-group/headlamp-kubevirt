@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseNamespaceList } from './clusterConfig';
 import {
   buildNadOptions,
+  findNadOption,
   nadListNamespaces,
   parseMultusConfig,
   parseNadRef,
@@ -118,5 +119,26 @@ describe('parseNamespaceList', () => {
   it('returns an empty list for empty input', () => {
     expect(parseNamespaceList('')).toEqual([]);
     expect(parseNamespaceList(undefined)).toEqual([]);
+  });
+});
+
+describe('findNadOption', () => {
+  const options = buildNadOptions(
+    [
+      { namespace: 'tenant-a', name: 'trunk-net' },
+      { namespace: 'networks', name: 'mgmt' },
+    ],
+    'tenant-a'
+  );
+  it('finds a NAD stored with its own namespace prefix', () => {
+    expect(findNadOption(options, 'tenant-a/trunk-net', 'tenant-a')?.value).toBe('trunk-net');
+  });
+  it('finds plain and prefixed names', () => {
+    expect(findNadOption(options, 'trunk-net', 'tenant-a')?.name).toBe('trunk-net');
+    expect(findNadOption(options, 'networks/mgmt', 'tenant-a')?.namespace).toBe('networks');
+  });
+  it('returns null when nothing is set or not found', () => {
+    expect(findNadOption(options, undefined, 'tenant-a')).toBeNull();
+    expect(findNadOption(options, 'other/x', 'tenant-a')).toBeNull();
   });
 });
