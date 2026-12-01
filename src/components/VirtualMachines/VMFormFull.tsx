@@ -44,6 +44,13 @@ import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
+import {
+  FirmwareType,
+  withCpuTopology,
+  withEfiPersistent,
+  withFirmwareType,
+  withNestedVirtualization,
+} from '../../utils/vmCpuFirmware';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -1299,8 +1306,9 @@ export default function VMFormFull({
   const handleCustomCpuChange = (value: string) => {
     const cores = parseInt(value);
     if (!isNaN(cores) && cores > 0) {
+      // Keep model, features, dedicatedCpuPlacement, numa, ...
       updateDomain({
-        cpu: { cores },
+        cpu: withCpuTopology(resource.spec?.template?.spec?.domain?.cpu, { cores }),
       });
     }
   };
@@ -1323,11 +1331,11 @@ export default function VMFormFull({
 
     if (!isNaN(coresNum) && !isNaN(socketsNum) && !isNaN(threadsNum)) {
       updateDomain({
-        cpu: {
+        cpu: withCpuTopology(resource.spec?.template?.spec?.domain?.cpu, {
           cores: coresNum,
           sockets: socketsNum,
           threads: threadsNum,
-        },
+        }),
       });
     }
   };
@@ -2139,20 +2147,11 @@ export default function VMFormFull({
   };
 
   // Advanced Details handlers
-  const handleFirmwareChange = (type: 'bios' | 'uefi' | 'uefi-secure') => {
-    if (type === 'bios') {
-      updateDomain({ firmware: undefined });
-    } else {
-      updateDomain({
-        firmware: {
-          bootloader: {
-            efi: {
-              secureBoot: type === 'uefi-secure',
-            },
-          },
-        },
-      });
-    }
+  const handleFirmwareChange = (type: FirmwareType) => {
+    // Keep uuid and serial: the guest sees them as its machine identity
+    updateDomain({
+      firmware: withFirmwareType(resource.spec?.template?.spec?.domain?.firmware, type),
+    });
   };
 
   const handleCpuModelChange = (model: string) => {
@@ -2200,18 +2199,8 @@ export default function VMFormFull({
   };
 
   const handleNestedVirtualizationChange = (enabled: boolean) => {
-    const currentCpu = resource.spec?.template?.spec?.domain?.cpu || {};
-    const features = enabled
-      ? [
-          { name: 'vmx', policy: 'require' },
-          { name: 'svm', policy: 'require' },
-        ]
-      : undefined;
     updateDomain({
-      cpu: {
-        ...currentCpu,
-        features,
-      },
+      cpu: withNestedVirtualization(resource.spec?.template?.spec?.domain?.cpu, enabled),
     });
   };
 
@@ -2240,16 +2229,8 @@ export default function VMFormFull({
   };
 
   const handleEfiPersistentChange = (enabled: boolean) => {
-    const efi = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi || {};
     updateDomain({
-      firmware: {
-        bootloader: {
-          efi: {
-            ...efi,
-            persistent: enabled || undefined,
-          },
-        },
-      },
+      firmware: withEfiPersistent(resource.spec?.template?.spec?.domain?.firmware, enabled),
     });
   };
 
@@ -5229,7 +5210,8 @@ export default function VMFormFull({
                   color="text.secondary"
                   sx={{ display: 'block', ml: 4 }}
                 >
-                  Adds both vmx (Intel) and svm (AMD) CPU features with policy: require
+                  Adds the vmx (Intel) and svm (AMD) CPU features with policy: optional, so the VM
+                  can run on either kind of node
                 </Typography>
               </Box>
             )}

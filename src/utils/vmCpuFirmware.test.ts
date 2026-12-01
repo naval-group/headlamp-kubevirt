@@ -1,0 +1,71 @@
+import { describe, expect, it } from 'vitest';
+import {
+  withCpuTopology,
+  withEfiPersistent,
+  withFirmwareType,
+  withNestedVirtualization,
+} from './vmCpuFirmware';
+
+const cpu = () => ({
+  cores: 4,
+  model: 'host-passthrough',
+  dedicatedCpuPlacement: true,
+  numa: { guestMappingPassthrough: {} },
+  features: [{ name: 'pdpe1gb', policy: 'require' }],
+});
+
+describe('withCpuTopology', () => {
+  it('changes the topology and keeps model, features, dedicated CPUs and NUMA', () => {
+    expect(withCpuTopology(cpu(), { cores: 8 })).toEqual({ ...cpu(), cores: 8 });
+    expect(withCpuTopology(cpu(), { cores: 2, sockets: 2, threads: 1 })).toEqual({
+      ...cpu(),
+      cores: 2,
+      sockets: 2,
+      threads: 1,
+    });
+  });
+});
+
+describe('withNestedVirtualization', () => {
+  it('adds vmx and svm as optional (require on both is unschedulable) and keeps other features', () => {
+    expect(withNestedVirtualization(cpu(), true).features).toEqual([
+      { name: 'pdpe1gb', policy: 'require' },
+      { name: 'vmx', policy: 'optional' },
+      { name: 'svm', policy: 'optional' },
+    ]);
+  });
+  it('removes only vmx and svm', () => {
+    const on = withNestedVirtualization(cpu(), true);
+    expect(withNestedVirtualization(on, false)).toEqual(cpu());
+    expect(withNestedVirtualization({ cores: 1 }, false)).toEqual({ cores: 1 });
+  });
+});
+
+describe('withFirmwareType', () => {
+  const fw = () => ({ uuid: 'u-1', serial: 's-1', bootloader: { bios: {} } });
+  it('keeps uuid and serial when switching to UEFI and back', () => {
+    const uefi = withFirmwareType(fw(), 'uefi-secure');
+    expect(uefi).toEqual({ uuid: 'u-1', serial: 's-1', bootloader: { efi: { secureBoot: true } } });
+    expect(withFirmwareType(uefi, 'bios')).toEqual({ uuid: 'u-1', serial: 's-1' });
+  });
+  it('keeps persistent EFI when switching secure boot', () => {
+    const fwEfi = { bootloader: { efi: { persistent: true, secureBoot: true } } };
+    expect(withFirmwareType(fwEfi, 'uefi')).toEqual({
+      bootloader: { efi: { persistent: true, secureBoot: false } },
+    });
+  });
+  it('removes firmware when nothing is left', () => {
+    expect(withFirmwareType({ bootloader: { efi: {} } }, 'bios')).toBeUndefined();
+  });
+});
+
+describe('withEfiPersistent', () => {
+  it('keeps uuid, serial and secure boot', () => {
+    const fw = { uuid: 'u-1', serial: 's-1', bootloader: { efi: { secureBoot: true } } };
+    expect(withEfiPersistent(fw, true)).toEqual({
+      uuid: 'u-1',
+      serial: 's-1',
+      bootloader: { efi: { secureBoot: true, persistent: true } },
+    });
+  });
+});

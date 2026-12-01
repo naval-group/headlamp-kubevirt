@@ -1,0 +1,72 @@
+import '@testing-library/jest-dom/vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import React, { useState } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import VMFormFull from './VMFormFull';
+
+vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
+  ApiProxy: { request: vi.fn().mockResolvedValue({ items: [] }) },
+  K8s: { useCluster: () => 'site-a' },
+}));
+vi.mock('../BootableVolumes/DataSource', () => ({ default: { useList: () => ({ items: [] }) } }));
+vi.mock('../InstanceTypes/VirtualMachineClusterInstanceType', () => ({
+  default: { useList: () => ({ items: [] }) },
+}));
+vi.mock('../../kubevirt/KubeVirt', () => ({ default: { useList: () => ({ items: [] }) } }));
+vi.mock('../NetworkAttachmentDefinitions/NetworkAttachmentDefinition', () => ({
+  default: { useList: () => ({ items: [] }) },
+}));
+vi.mock('../../hooks/useFeatureGate', () => ({ default: () => false }));
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Resource = Record<string, any>;
+
+const vm = (): Resource => ({
+  apiVersion: 'kubevirt.io/v1',
+  kind: 'VirtualMachine',
+  metadata: { name: 'vm-a', namespace: 'tenant-a', uid: 'uid-vm-a', resourceVersion: '1' },
+  spec: {
+    runStrategy: 'Halted',
+    template: {
+      spec: {
+        domain: {
+          cpu: { cores: 4, model: 'host-passthrough', dedicatedCpuPlacement: true },
+          memory: { guest: '4Gi' },
+          firmware: { uuid: 'u-1', serial: 's-1' },
+          devices: {},
+        },
+      },
+    },
+  },
+});
+
+// Renders the whole VM form, which is slow on a busy machine
+describe('VMFormFull CPU', { timeout: 15000 }, () => {
+  it('changing vCPUs keeps the CPU model and dedicated CPU placement', () => {
+    const latest = { current: vm() };
+    function Harness() {
+      const [resource, setResource] = useState(vm());
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Harness />);
+    fireEvent.change(screen.getByLabelText('vCPU'), { target: { value: '8' } });
+    expect(latest.current.spec.template.spec.domain.cpu).toEqual({
+      cores: 8,
+      model: 'host-passthrough',
+      dedicatedCpuPlacement: true,
+    });
+    expect(latest.current.spec.template.spec.domain.firmware).toEqual({
+      uuid: 'u-1',
+      serial: 's-1',
+    });
+  });
+});
