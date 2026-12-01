@@ -1344,6 +1344,9 @@ export default function VMFormFull({
   // The domain as it was when the form opened: withGuestMemory decides which memory request and
   // limit follow the guest memory from it, not from the half-edited value
   const initialDomainRef = React.useRef(resource.spec?.template?.spec?.domain);
+  // Text in the memory box while it is being edited. The spec only takes whole numbers above 0,
+  // so without this the box could not be emptied to type a new value (2 -> "" -> 3 became 23).
+  const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
 
   const handleCustomMemoryChange = (value: string, unit: MemoryUnit) => {
     const amount = parseInt(value);
@@ -3236,12 +3239,20 @@ export default function VMFormFull({
                   <TextField
                     fullWidth
                     label="Memory"
-                    value={customMemory}
-                    onChange={e => handleCustomMemoryChange(e.target.value, customMemoryUnit)}
+                    value={memoryDraft ?? customMemory}
+                    onChange={e => {
+                      setMemoryDraft(e.target.value);
+                      handleCustomMemoryChange(e.target.value, customMemoryUnit);
+                    }}
+                    // Empty or invalid when leaving the box: show the value that will be saved
+                    onBlur={() => setMemoryDraft(null)}
                     inputProps={{ min: 1, type: 'number' }}
                     error={!!memoryError}
                     helperText={
                       memoryError ||
+                      (memoryDraft === ''
+                        ? `Enter the memory (${guestMemory || 'not set'} is kept until you do)`
+                        : undefined) ||
                       (guestMemory && !customMemoryForm
                         ? `Current: ${guestMemory} (shown as entered in the VM spec)`
                         : 'Guest memory (spec.domain.memory.guest)')
