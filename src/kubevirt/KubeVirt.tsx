@@ -96,8 +96,17 @@ class KubeVirt extends KubeObject {
     return this.spec?.configuration?.permittedHostDevices?.mediatedDevices || [];
   }
 
+  /**
+   * Deep copy of the KubeVirt CR to edit and PUT. A shallow copy shared spec/configuration with
+   * the cached object, so an edit changed the cached CR before the server accepted it, and a
+   * rejected save (403, 409, ...) was still shown as applied.
+   */
+  private editableCopy() {
+    return structuredClone(this.jsonData);
+  }
+
   async updatePermittedHostDevices(permittedHostDevices: PermittedHostDevices) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     updated.spec.configuration.permittedHostDevices = permittedHostDevices;
@@ -105,7 +114,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateFeatureGates(featureGates: string[], disabledFeatureGates: string[]) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     if (!updated.spec.configuration.developerConfiguration) {
@@ -117,7 +126,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateMigrationConfig(migrationConfig: MigrationConfig) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     updated.spec.configuration.migrations = migrationConfig;
@@ -125,7 +134,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateCommonInstancetypes(enabled: boolean) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     if (!updated.spec.configuration.commonInstancetypesDeployment) {
@@ -136,7 +145,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateMemoryOvercommit(overcommit: number) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     if (!updated.spec.configuration.developerConfiguration) {
@@ -147,7 +156,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateLiveUpdateConfig(liveUpdateConfig: LiveUpdateConfig) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     updated.spec.configuration.liveUpdateConfiguration = liveUpdateConfig;
@@ -155,7 +164,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateNetworkConfig(networkConfig: NetworkConfig) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     updated.spec.configuration.network = networkConfig;
@@ -171,7 +180,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateMonitoringConfig(monitorNamespace: string, monitorAccount: string) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (monitorNamespace) {
       updated.spec.monitorNamespace = monitorNamespace;
@@ -187,7 +196,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateEvictionStrategy(strategy: string) {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     if (strategy) {
@@ -203,7 +212,7 @@ class KubeVirt extends KubeObject {
   }
 
   async updateRoleAggregationStrategy(strategy: 'AggregateToDefault' | 'Manual') {
-    const updated = { ...this.jsonData };
+    const updated = this.editableCopy();
     if (!updated.spec) updated.spec = {};
     if (!updated.spec.configuration) updated.spec.configuration = {};
     if (strategy === 'Manual') {
