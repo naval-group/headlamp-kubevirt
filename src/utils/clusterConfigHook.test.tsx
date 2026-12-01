@@ -3,9 +3,10 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearClusterConfigCache, useClusterConfig } from './clusterConfig';
 
+let cluster = 'site-a';
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   ApiProxy: { request: vi.fn() },
-  K8s: { useCluster: () => 'site-a' },
+  K8s: { useCluster: () => cluster },
 }));
 
 const request = vi.mocked(ApiProxy.request);
@@ -13,6 +14,7 @@ const kubevirts = { items: [{ metadata: { namespace: 'kubevirt' } }] };
 
 describe('useClusterConfig', () => {
   afterEach(() => {
+    cluster = 'site-a';
     request.mockReset();
     clearClusterConfigCache();
   });
@@ -37,5 +39,27 @@ describe('useClusterConfig', () => {
       metricsDisabled: 'true',
       'multus.namespaceIsolation': 'true',
     });
+  });
+
+  it("never shows the previous cluster's config after a switch, not even for one render", async () => {
+    request.mockImplementation((async (path: string) => {
+      if (path.endsWith('/kubevirts')) return kubevirts;
+      return cluster === 'site-a' ? { data: { metricsDisabled: 'true' } } : { data: {} };
+    }) as unknown as typeof ApiProxy.request);
+    const seen: Array<{ cluster: string; data: Record<string, string> }> = [];
+    const { result, rerender } = renderHook(() => {
+      const config = useClusterConfig();
+      seen.push({ cluster, data: config.data });
+      return config;
+    });
+    await waitFor(() => expect(result.current.data.metricsDisabled).toBe('true'));
+
+    cluster = 'site-b';
+    rerender();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+
+    const siteB = seen.filter(r => r.cluster === 'site-b');
+    expect(siteB.length).toBeGreaterThan(0);
+    expect(siteB.every(r => r.data.metricsDisabled === undefined)).toBe(true);
   });
 });

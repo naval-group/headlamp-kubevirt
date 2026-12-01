@@ -146,31 +146,40 @@ export function initialClusterConfigState(cluster: string | null | undefined): C
 export function useClusterConfig(): ClusterConfigState & { reload: () => void } {
   // Each cluster has its own ConfigMap: reload when the user switches cluster
   const cluster = K8s.useCluster();
-  const [state, setState] = useState<ClusterConfigState>(() => initialClusterConfigState(cluster));
+  const key = cluster || '';
+  // State is tagged with its cluster: right after a switch (before the effect below runs), the
+  // previous cluster's config must not be shown, not even for one render
+  const [state, setState] = useState<{ key: string; value: ClusterConfigState }>(() => ({
+    key,
+    value: initialClusterConfigState(key),
+  }));
   const [generation, setGeneration] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    const key = cluster || '';
     // Known cluster: keep showing its cached config while refreshing; unknown: start empty
-    setState(initialClusterConfigState(key));
+    setState({ key, value: initialClusterConfigState(key) });
     readClusterConfig().then(result => {
       if (cancelled) return;
       if (!result.error) {
         configCache.set(key, result);
-        setState({ ...result, loaded: true });
+        setState({ key, value: { ...result, loaded: true } });
         return;
       }
       // Read failed (e.g. 502): keep the last good config of this cluster, if any, rather than
       // falling back to an empty one (which would turn metrics back on, isolation off, ...)
       const last = configCache.get(key);
-      setState(last ? { ...last, error: result.error, loaded: true } : { ...result, loaded: true });
+      setState({
+        key,
+        value: last ? { ...last, error: result.error, loaded: true } : { ...result, loaded: true },
+      });
     });
     return () => {
       cancelled = true;
     };
-  }, [generation, cluster]);
+  }, [generation, key]);
 
   const reload = useCallback(() => setGeneration(g => g + 1), []);
-  return { ...state, reload };
+  const current = state.key === key ? state.value : initialClusterConfigState(key);
+  return { ...current, reload };
 }

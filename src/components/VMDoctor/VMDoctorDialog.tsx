@@ -169,6 +169,12 @@ export default function VMDoctorDialog({
   );
 
   const metricsDisabled = useMetricsDisabled();
+  // Metrics turned off while a metrics tab is open (config read later): move to a visible tab
+  React.useEffect(() => {
+    if (metricsDisabled && (activeTab === TAB_METRICS || activeTab === TAB_QUERIER)) {
+      setActiveTab(TAB_CONDITIONS);
+    }
+  }, [metricsDisabled, activeTab]);
   const tabs: TabDef[] = [
     {
       icon: 'mdi:card-account-details',

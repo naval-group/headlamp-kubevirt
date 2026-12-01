@@ -19,6 +19,10 @@ export default function VMDoctor() {
   const { namespace, name } = useParams<{ namespace: string; name: string }>();
   const [activeTab, setActiveTab] = useState(0);
   const metricsDisabled = useMetricsDisabled();
+  // Metrics turned off while the Metrics tab is open (config read later): back to the first tab
+  React.useEffect(() => {
+    if (metricsDisabled && activeTab === 2) setActiveTab(0);
+  }, [metricsDisabled, activeTab]);
   const [vmItem] = VirtualMachine.useGet(name, namespace);
   const [vmiData, setVmiData] = useState<VMIData | null>(null);
   const [podName, setPodName] = useState<string>('');
