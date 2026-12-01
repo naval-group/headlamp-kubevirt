@@ -57,6 +57,7 @@ import {
   getGuestMemory,
   hugepagesMemoryError,
   MemoryUnit,
+  quantityToBytes,
   toFormMemory,
   vmMemoryError,
   withGuestMemory,
@@ -1353,6 +1354,25 @@ export default function VMFormFull({
   // Text in the memory box while it is being edited. The spec only takes whole numbers above 0,
   // so without this the box could not be emptied to type a new value (2 -> "" -> 3 became 23).
   const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
+  // Unit shown while editing. Kept fixed while the box has focus: worked out from the saved value
+  // it could change mid-typing (1024 MiB is exactly 1 GiB, so the next digit would be in GiB).
+  const [memoryUnitDraft, setMemoryUnitDraft] = useState<MemoryUnit | null>(null);
+  const shownMemoryUnit: MemoryUnit = memoryUnitDraft ?? customMemoryUnit;
+
+  // Changing the unit keeps the same amount of memory (2 GiB -> 2048 MiB). A value that cannot be
+  // shown exactly in the new unit (e.g. 1536 MiB in GiB, or 4G) empties the box for a new value.
+  const handleMemoryUnitChange = (unit: MemoryUnit) => {
+    setMemoryUnitDraft(unit);
+    const bytes = quantityToBytes(guestMemory);
+    const size = unit === 'Gi' ? 2 ** 30 : 2 ** 20;
+    if (bytes && bytes % size === 0) {
+      const value = String(bytes / size);
+      setMemoryDraft(value);
+      handleCustomMemoryChange(value, unit);
+    } else {
+      setMemoryDraft('');
+    }
+  };
 
   const handleCustomMemoryChange = (value: string, unit: MemoryUnit) => {
     const amount = parseInt(value);
@@ -3248,10 +3268,14 @@ export default function VMFormFull({
                     value={memoryDraft ?? customMemory}
                     onChange={e => {
                       setMemoryDraft(e.target.value);
-                      handleCustomMemoryChange(e.target.value, customMemoryUnit);
+                      handleCustomMemoryChange(e.target.value, shownMemoryUnit);
                     }}
-                    // Empty or invalid when leaving the box: show the value that will be saved
-                    onBlur={() => setMemoryDraft(null)}
+                    onFocus={() => setMemoryUnitDraft(u => u ?? customMemoryUnit)}
+                    // Leaving the box: show the value that will be saved, in its own unit
+                    onBlur={() => {
+                      setMemoryDraft(null);
+                      setMemoryUnitDraft(null);
+                    }}
                     inputProps={{ min: 1, type: 'number' }}
                     error={!!memoryError}
                     helperText={
@@ -3265,10 +3289,8 @@ export default function VMFormFull({
                     }
                   />
                   <Select
-                    value={customMemoryUnit}
-                    onChange={e =>
-                      handleCustomMemoryChange(customMemory, e.target.value as MemoryUnit)
-                    }
+                    value={shownMemoryUnit}
+                    onChange={e => handleMemoryUnitChange(e.target.value as MemoryUnit)}
                     sx={{ minWidth: 80 }}
                   >
                     <MenuItem value="Mi">MiB</MenuItem>

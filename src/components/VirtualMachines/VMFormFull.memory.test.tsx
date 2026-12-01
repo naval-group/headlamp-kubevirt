@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
@@ -110,4 +110,37 @@ describe('VMFormFull memory box', () => {
     });
     expect(screen.queryByText(/above the memory limit/)).not.toBeInTheDocument();
   });
+
+  it('keeps the unit while typing (1024 MiB must not turn the next digit into GiB)', () => {
+    const latest = renderForm(vm({ devices: {}, memory: { guest: '1536Mi' } }));
+    fireEvent.focus(memoryBox());
+    for (const v of ['1', '10', '102', '1024', '10240']) {
+      fireEvent.change(memoryBox(), { target: { value: v } });
+    }
+    expect(latest.current.spec.template.spec.domain.memory.guest).toBe('10240Mi');
+    fireEvent.blur(memoryBox());
+    expect(memoryBox().value).toBe('10'); // shown as 10 GiB once left
+  });
+
+  it('keeps the same memory when the unit is changed', () => {
+    const latest = renderForm(vm({ devices: {}, memory: { guest: '2Gi' } }));
+    pickUnit('MiB');
+    expect(memoryBox().value).toBe('2048');
+    expect(latest.current.spec.template.spec.domain.memory.guest).toBe('2048Mi');
+  });
+
+  it('asks for a new value when the memory cannot be shown in the new unit', () => {
+    const latest = renderForm(vm({ devices: {}, memory: { guest: '4G' } }));
+    pickUnit('MiB');
+    expect(memoryBox().value).toBe('');
+    expect(screen.getByText(/Enter the memory \(4G is kept until you do\)/)).toBeInTheDocument();
+    expect(latest.current.spec.template.spec.domain.memory.guest).toBe('4G');
+  });
 });
+
+/** Opens the memory unit dropdown next to the memory box and picks `label`. */
+function pickUnit(label: string) {
+  const row = memoryBox().closest('.MuiBox-root') as HTMLElement;
+  fireEvent.mouseDown(row.querySelector('[aria-haspopup="listbox"]') as HTMLElement);
+  fireEvent.click(within(screen.getByRole('listbox')).getByText(label));
+}
