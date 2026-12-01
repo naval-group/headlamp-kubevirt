@@ -29,7 +29,13 @@ import { useTheme } from '@mui/material/styles';
 import { useSnackbar } from 'notistack';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { safeError } from '../../utils/sanitize';
-import { dumpYaml, extractParams, parseYaml, substituteParams } from '../../utils/templateUtils';
+import {
+  buildTemplateResource,
+  dumpYaml,
+  extractParams,
+  parseYaml,
+  substituteParams,
+} from '../../utils/templateUtils';
 import CRDDocsViewer from '../common/CRDDocsViewer';
 import VMFormFull from '../VirtualMachines/VMFormFull';
 
@@ -233,14 +239,12 @@ export default function CreateTemplateWizard({
     [message, parameters]
   );
 
-  const templateSpec = useMemo(() => {
-    const ns = vmResource.metadata?.namespace || 'default';
-    return {
-      apiVersion: 'template.kubevirt.io/v1alpha1',
-      kind: 'VirtualMachineTemplate',
-      metadata: { name: templateName.trim() || 'unnamed', namespace: ns },
-      spec: {
-        virtualMachine: vmResource,
+  const templateSpec = useMemo(
+    () =>
+      buildTemplateResource({
+        existing: initialTemplate?.jsonData,
+        name: templateName.trim() || 'unnamed',
+        vmResource,
         parameters: parameters
           .filter(p => p.name.trim())
           .map(p => {
@@ -255,10 +259,10 @@ export default function CreateTemplateWizard({
             if (p.required) param.required = true;
             return param;
           }),
-        ...(message.trim() ? { message: message.trim() } : {}),
-      },
-    };
-  }, [vmResource, templateName, parameters, message]);
+        message,
+      }),
+    [vmResource, templateName, parameters, message, initialTemplate]
+  );
 
   const handleCreate = async () => {
     if (!templateName.trim()) {
@@ -276,21 +280,10 @@ export default function CreateTemplateWizard({
             ns
           )}/virtualmachinetemplates`;
 
-      // For update, preserve resourceVersion
-      const specToSend =
-        isEdit && initialTemplate
-          ? {
-              ...templateSpec,
-              metadata: {
-                ...templateSpec.metadata,
-                resourceVersion: initialTemplate.jsonData?.metadata?.resourceVersion,
-              },
-            }
-          : templateSpec;
-
+      // For update, templateSpec carries the template's metadata incl. resourceVersion
       await ApiProxy.request(endpoint, {
         method: isEdit ? 'PUT' : 'POST',
-        body: JSON.stringify(specToSend),
+        body: JSON.stringify(templateSpec),
         headers: { 'Content-Type': 'application/json' },
       });
       enqueueSnackbar(`Template "${templateName}" ${isEdit ? 'updated' : 'created'}`, {
@@ -780,7 +773,7 @@ export default function CreateTemplateWizard({
                   <strong>Template:</strong> {templateName || '-'}
                 </Typography>
                 <Typography variant="body2">
-                  <strong>Namespace:</strong> {vmResource.metadata?.namespace || 'default'}
+                  <strong>Namespace:</strong> {templateSpec.metadata.namespace}
                 </Typography>
                 <Typography variant="body2">
                   <strong>Parameters:</strong> {parameters.filter(p => p.name).length} (
