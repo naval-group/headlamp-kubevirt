@@ -44,6 +44,11 @@ import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
+import {
+  dvtsAfterRemovingVolume,
+  isBootOrCloudInitVolume,
+  updateDiskDevice,
+} from '../../utils/vmDisks';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -403,15 +408,16 @@ export default function VMFormFull({
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
 
-    // Parse volumes, excluding cloudinitdisk and rootdisk
+    // Parse volumes, excluding the ones shown in the boot and cloud-init sections
+    const dvtsForBoot = resource.spec?.dataVolumeTemplates || [];
     const additionalVolumes = volumes.filter(
-      (v: KubeResourceBuilder) =>
-        v.name !== 'cloudinitdisk' && !v.name?.includes('root') && !v.name?.includes('boot')
+      (v: KubeResourceBuilder) => !isBootOrCloudInitVolume(v, dvtsForBoot)
     );
 
     return additionalVolumes.map((vol: KubeResourceBuilder) => {
       const diskDevice = disks.find((d: KubeResourceBuilder) => d.name === vol.name);
-      const bus = diskDevice?.disk?.bus || 'virtio';
+      const bus =
+        diskDevice?.disk?.bus || diskDevice?.lun?.bus || diskDevice?.cdrom?.bus || 'virtio';
 
       // Determine source type from volume structure
       let sourceType: AdditionalDisk['sourceType'] = 'empty';
@@ -439,12 +445,13 @@ export default function VMFormFull({
         sourceType = 'persistentVolumeClaim';
         sourceDetail = vol.persistentVolumeClaim.claimName;
       } else if (vol.dataVolume) {
-        sourceType = 'dataVolume';
-        sourceDetail = vol.dataVolume.name;
         // Look up DVT to get import details for rehydration
         const dvt = (resource.spec?.dataVolumeTemplates || []).find(
           (d: KubeResourceBuilder) => d.metadata?.name === vol.dataVolume.name
         );
+        // No DataVolumeTemplate: the volume uses an existing DataVolume by name
+        sourceType = dvt ? 'dataVolume' : 'dataVolumeExisting';
+        sourceDetail = vol.dataVolume.name;
         if (dvt?.spec?.source) {
           // This is an imported DataVolume, not a boot source (which uses sourceRef)
           if (dvt.spec.source.http) {
@@ -486,6 +493,7 @@ export default function VMFormFull({
         bus,
         volumeMode,
         serial,
+        bootOrder: diskDevice?.bootOrder,
         accessMode: dvtAccessMode || ('ReadWriteOnce' as const),
         size: dvtSize || vol.emptyDisk?.capacity || '10Gi',
         storageClass: dvtStorageClass,
@@ -1556,33 +1564,78 @@ export default function VMFormFull({
     const needsDVT = ['clone', 'snapshot', 'dataVolume', 'blank'].includes(diskFormData.sourceType);
 
     if (diskEditIndex !== null) {
-      // Edit existing disk - TODO: handle DVT updates
+      // Edit existing disk: change only what was edited in the VM's own objects, in place
       const oldDisk = currentAdditionalDisks[diskEditIndex];
+      const oldVolume = volumes.find((v: KubeResourceBuilder) => v.name === oldDisk.name);
+      const oldDevice = disks.find((d: KubeResourceBuilder) => d.name === oldDisk.name);
+      const sourceUnchanged =
+        diskFormData.sourceType === oldDisk.sourceType &&
+        diskFormData.sourceDetail === oldDisk.sourceDetail &&
+        diskFormData.sourceNamespace === oldDisk.sourceNamespace;
 
-      const newVolumes = volumes.map((v: KubeResourceBuilder) => {
-        if (v.name !== oldDisk.name) return v;
-        return buildVolumeFromDiskFormData(diskFormData);
-      });
-
-      const { type: deviceType, device: newDiskDevice } =
-        buildDiskDeviceFromDiskFormData(diskFormData);
-      const existingFilesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
-
-      // Remove old entry from both disks and filesystems, add new to correct list
-      const newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== oldDisk.name);
-      const newFilesystems = existingFilesystems.filter(
-        (f: KubeResourceBuilder) => f.name !== oldDisk.name
+      // DataVolumeTemplate disks are rebuilt while creating, or when their source changed. An
+      // existing VM's DataVolumes already exist, so an unchanged one is kept as it is.
+      const rebuildDvt = needsDVT && (!editMode || !sourceUnchanged);
+      // Same source: keep the volume (an existing DataVolume/PVC stays the same one)
+      const keepVolume = sourceUnchanged && !!oldVolume && !rebuildDvt;
+      const newVolume = keepVolume
+        ? { ...oldVolume, name: diskFormData.name }
+        : buildVolumeFromDiskFormData(diskFormData);
+      const newVolumes = volumes.map((v: KubeResourceBuilder) =>
+        v.name === oldDisk.name ? newVolume : v
       );
-      if (deviceType === 'filesystem') {
-        newFilesystems.push(newDiskDevice);
+      let newDataVolumeTemplates = dataVolumeTemplates;
+      if (oldVolume && !keepVolume) {
+        newDataVolumeTemplates = dvtsAfterRemovingVolume(oldVolume, volumes, dataVolumeTemplates);
+        if (needsDVT) {
+          newDataVolumeTemplates = [
+            ...newDataVolumeTemplates,
+            buildDataVolumeTemplate(diskFormData),
+          ];
+        }
+      }
+
+      const existingFilesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
+      let newDisks = disks;
+      let newFilesystems = existingFilesystems;
+      if (diskFormData.sourceType === 'containerPath') {
+        const { device } = buildDiskDeviceFromDiskFormData(diskFormData);
+        newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== oldDisk.name);
+        newFilesystems = [
+          ...existingFilesystems.filter((f: KubeResourceBuilder) => f.name !== oldDisk.name),
+          device,
+        ];
       } else {
-        newDisks.push(newDiskDevice);
+        const serialChanged =
+          diskFormData.volumeMode !== oldDisk.volumeMode || diskFormData.serial !== oldDisk.serial;
+        const device = updateDiskDevice(oldDevice, {
+          name: diskFormData.name,
+          bus: diskFormData.bus,
+          serial: serialChanged
+            ? diskFormData.volumeMode === 'Block'
+              ? diskFormData.serial || null
+              : null
+            : undefined,
+          bootOrder:
+            diskFormData.bootOrder !== oldDisk.bootOrder
+              ? diskFormData.bootOrder ?? null
+              : undefined,
+        });
+        // Keep the disk's position: without bootOrder, disk order decides the boot order
+        newDisks = oldDevice
+          ? disks.map((d: KubeResourceBuilder) => (d === oldDevice ? device : d))
+          : [...disks, device];
+        newFilesystems = existingFilesystems.filter(
+          (f: KubeResourceBuilder) => f.name !== oldDisk.name
+        );
       }
 
       onChange({
         ...resource,
         spec: {
           ...resource.spec,
+          dataVolumeTemplates:
+            newDataVolumeTemplates.length > 0 ? newDataVolumeTemplates : undefined,
           template: {
             ...resource.spec?.template,
             spec: {
@@ -1852,12 +1905,18 @@ export default function VMFormFull({
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
     const dataVolumeTemplates = resource.spec?.dataVolumeTemplates || [];
 
+    const removedVolume = volumes.find((v: KubeResourceBuilder) => v.name === diskToRemove.name);
     const newVolumes = volumes.filter((v: KubeResourceBuilder) => v.name !== diskToRemove.name);
     const newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== diskToRemove.name);
-    // Also remove matching dataVolumeTemplate (for clone/snapshot/dataVolume disks)
-    const newDvts = dataVolumeTemplates.filter(
-      (d: KubeResourceBuilder) => d.metadata?.name !== diskToRemove.name
+    const filesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
+    const newFilesystems = filesystems.filter(
+      (f: KubeResourceBuilder) => f.name !== diskToRemove.name
     );
+    // Also remove its dataVolumeTemplate: matched by the DataVolume the volume uses (e.g.
+    // "<vm>-<disk>"), not by the disk name, and only if no other volume uses it
+    const newDvts = removedVolume
+      ? dvtsAfterRemovingVolume(removedVolume, volumes, dataVolumeTemplates)
+      : dataVolumeTemplates;
 
     onChange({
       ...resource,
@@ -1876,6 +1935,7 @@ export default function VMFormFull({
               devices: {
                 ...resource.spec?.template?.spec?.domain?.devices,
                 disks: newDisks,
+                filesystems: newFilesystems.length > 0 ? newFilesystems : undefined,
               },
             },
           },
@@ -1923,35 +1983,20 @@ export default function VMFormFull({
       return v;
     });
 
-    // Handle disk device updates (volumeMode, serial, bus)
+    // Handle disk device updates (volumeMode, serial, bus): keep every other device field
     const newDisks = disks.map((d: KubeResourceBuilder) => {
       if (d.name !== diskToUpdate.name) return d;
-
-      // Determine the new volumeMode
       const newVolumeMode = updates.volumeMode ?? diskToUpdate.volumeMode ?? 'Filesystem';
-      const newBus = updates.bus ?? d.disk?.bus ?? 'virtio';
-
-      // Build disk device based on volumeMode
-      if (newVolumeMode === 'Filesystem') {
-        const result = {
-          name: d.name,
-          disk: {
-            bus: newBus,
-          },
-        };
-        return result;
-      } else {
-        // Block mode - include serial
-        const newSerial = updates.serial ?? d.serial ?? '';
-        const result = {
-          name: d.name,
-          disk: {
-            bus: newBus,
-          },
-          ...(newSerial && { serial: newSerial }),
-        };
-        return result;
-      }
+      return updateDiskDevice(d, {
+        name: d.name,
+        bus: updates.bus,
+        serial:
+          newVolumeMode === 'Filesystem'
+            ? null
+            : updates.serial !== undefined
+            ? updates.serial || null
+            : undefined,
+      });
     });
 
     // Update both volumes and disks in one onChange
@@ -3470,10 +3515,15 @@ export default function VMFormFull({
               )}
 
               {/* Additional Disks (exclude special volumes) */}
+              {/* index = position in currentAdditionalDisks (the special volumes are skipped
+                  here, so the row number is not the index) */}
               {currentAdditionalDisks
-                .filter(d => !['configMap', 'secret', 'serviceAccount'].includes(d.sourceType))
-                .map((disk, index) => (
-                  <TableRow key={index}>
+                .map((disk, index) => ({ disk, index }))
+                .filter(
+                  ({ disk }) => !['configMap', 'secret', 'serviceAccount'].includes(disk.sourceType)
+                )
+                .map(({ disk, index }) => (
+                  <TableRow key={disk.name}>
                     <TableCell>
                       <Typography variant="body2">{disk.name}</Typography>
                     </TableCell>
