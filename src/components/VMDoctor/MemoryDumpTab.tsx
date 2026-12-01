@@ -21,7 +21,7 @@ import {
 import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { isFeatureGateEnabled } from '../../utils/featureGates';
-import { getForensicSettings } from '../../utils/pluginSettings';
+import { ForensicSettings, getForensicSettings } from '../../utils/pluginSettings';
 import { isValidK8sName, safeError } from '../../utils/sanitize';
 import { getDumpPhaseColor, getDumpPhaseIcon, getPVCPhaseColor } from '../../utils/statusColors';
 import ConfirmDialog from '../common/ConfirmDialog';
@@ -351,6 +351,157 @@ function ForensicCommandChip({
   return chip;
 }
 
+const ANALYSIS_POD_APP = 'volatility3-analysis';
+
+/** Labels the plugin puts on a Volatility3 analysis pod for one VM / dump PVC. */
+export function analysisPodLabels(vmName: string, pvcName: string): Record<string, string> {
+  return {
+    app: ANALYSIS_POD_APP,
+    'kubevirt.io/vm': vmName,
+    'kubevirt.io/memory-dump': pvcName,
+  };
+}
+
+/**
+ * True when `pod` is the plugin's analysis pod for this VM and dump PVC. Pod
+ * names (vol3-<pvc>) are predictable, so an existing pod with that name is only
+ * reused (or deleted) when its labels match.
+ */
+export function isOwnAnalysisPod(
+  pod: { metadata?: { labels?: Record<string, string> } } | null | undefined,
+  vmName: string,
+  pvcName: string
+): boolean {
+  const labels = pod?.metadata?.labels || {};
+  return Object.entries(analysisPodLabels(vmName, pvcName)).every(([k, v]) => labels[k] === v);
+}
+
+/**
+ * Pod spec for the Volatility3 analysis pod. Hardened: no service account
+ * token, no privilege escalation, all capabilities dropped, RuntimeDefault
+ * seccomp. It runs as the qemu user (107): the dump file is written by
+ * virt-launcher/libvirt as qemu and created with mode 0600, so uid 107 can read
+ * it, while root without capabilities (no DAC_OVERRIDE) could not. HOME points
+ * to a writable emptyDir for the volatility3 cache.
+ */
+export function buildAnalysisPod({
+  podName,
+  namespace,
+  vmName,
+  pvcName,
+  forensic,
+  kernelRelease,
+}: {
+  podName: string;
+  namespace: string;
+  vmName: string;
+  pvcName: string;
+  forensic: ForensicSettings;
+  kernelRelease?: string;
+}) {
+  const containerSecurityContext = {
+    allowPrivilegeEscalation: false,
+    capabilities: { drop: ['ALL'] },
+  };
+  const initContainers: Array<{
+    name: string;
+    image: string;
+    imagePullPolicy: string;
+    command: string[];
+    volumeMounts: Array<{ name: string; mountPath: string }>;
+    securityContext: typeof containerSecurityContext;
+  }> = [];
+  const volumes: Array<{
+    name: string;
+    persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
+    emptyDir?: Record<string, never>;
+  }> = [
+    {
+      name: 'memdump',
+      persistentVolumeClaim: {
+        claimName: pvcName,
+        readOnly: true,
+      },
+    },
+    {
+      name: 'symbols',
+      emptyDir: {},
+    },
+    {
+      name: 'tmp',
+      emptyDir: {},
+    },
+  ];
+  const volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }> = [
+    {
+      name: 'memdump',
+      mountPath: '/dump',
+      readOnly: true,
+    },
+    {
+      name: 'symbols',
+      mountPath: '/usr/local/lib/python3.12/site-packages/volatility3/symbols/linux',
+    },
+    // Writable scratch / HOME (volatility3 cache) for the non-root user
+    { name: 'tmp', mountPath: '/tmp' },
+  ];
+
+  if (kernelRelease) {
+    // Kernel detected via guest agent — add ISF init container to copy pre-built symbols
+    const isfImage = `${forensic.isfRegistry}/${forensic.isfRepo}:${kernelRelease}${forensic.isfSuffix}`;
+    const isfPullPolicy = forensic.isfRegistry.startsWith('localhost') ? 'Never' : 'IfNotPresent';
+    initContainers.push({
+      name: 'isf-init',
+      image: isfImage,
+      imagePullPolicy: isfPullPolicy,
+      command: ['sh', '-c', 'cp /symbols/linux/*.json /vol3-symbols/'],
+      volumeMounts: [{ name: 'symbols', mountPath: '/vol3-symbols' }],
+      securityContext: containerSecurityContext,
+    });
+  }
+
+  return {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: podName,
+      namespace,
+      labels: analysisPodLabels(vmName, pvcName),
+    },
+    spec: {
+      automountServiceAccountToken: false,
+      ...(initContainers.length > 0 ? { initContainers } : {}),
+      containers: [
+        {
+          name: 'vol3',
+          image: forensic.toolboxImage,
+          imagePullPolicy: forensic.toolboxImage.startsWith('localhost') ? 'Never' : 'IfNotPresent',
+          command: ['sleep', 'infinity'],
+          volumeMounts,
+          securityContext: containerSecurityContext,
+          env: [
+            { name: 'HOME', value: '/tmp' },
+            ...(kernelRelease ? [{ name: 'KERNEL_RELEASE', value: kernelRelease }] : []),
+          ],
+          resources: {
+            requests: { cpu: '500m', memory: '4Gi' },
+            limits: { cpu: '2', memory: '12Gi' },
+          },
+        },
+      ],
+      volumes,
+      securityContext: {
+        runAsNonRoot: true,
+        runAsUser: 107,
+        runAsGroup: 107,
+        fsGroup: 107,
+        seccompProfile: { type: 'RuntimeDefault' },
+      },
+      restartPolicy: 'Never',
+    },
+  };
+}
+
 /** True when an ApiProxy error is a 404 (resource gone). */
 export function isNotFound(e: unknown): boolean {
   if ((e as { status?: number } | null)?.status === 404) return true;
@@ -576,7 +727,19 @@ export default function MemoryDumpTab({
     const podName = `vol3-${selectedDump}`;
     ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`)
       .then(
-        (pod: { status?: { phase?: string }; spec?: { containers?: Array<{ name: string }> } }) => {
+        (pod: {
+          metadata?: { labels?: Record<string, string> };
+          status?: { phase?: string };
+          spec?: { containers?: Array<{ name: string }> };
+        }) => {
+          // A pod with this name that the plugin did not create for this
+          // VM/dump is not attached to (exec) — treat it as no analysis pod.
+          if (!isOwnAnalysisPod(pod, vmName, selectedDump)) {
+            setAnalysisPodName(null);
+            setAnalysisPodStatus('none');
+            setShowAnalysisTerminal(false);
+            return;
+          }
           const phase = pod?.status?.phase;
           const containers = pod?.spec?.containers || [];
           const mainContainer = containers[0]?.name || 'vol3';
@@ -599,7 +762,7 @@ export default function MemoryDumpTab({
         setAnalysisPodStatus('none');
         setShowAnalysisTerminal(false);
       });
-  }, [selectedDump, namespace]);
+  }, [selectedDump, namespace, vmName]);
 
   // Poll analysis pod until running
   const pollAnalysisPod = useCallback(
@@ -843,14 +1006,21 @@ export default function MemoryDumpTab({
       // 2. Delete the analysis pod for this PVC and wait for it to be gone
       const podName = `vol3-${pvcToDelete}`;
       const podUrl = `/api/v1/namespaces/${namespace}/pods/${podName}`;
-      let podExists = true;
+      let pod = null;
       try {
-        await ApiProxy.request(podUrl, { method: 'DELETE', isJSON: false });
+        pod = await ApiProxy.request(podUrl);
       } catch (e: unknown) {
         if (!isNotFound(e)) throw e;
-        podExists = false;
       }
-      if (podExists) await waitForDeletion(podUrl);
+      // Never delete a pod with this name that the plugin did not create
+      if (pod && isOwnAnalysisPod(pod, vmName, pvcToDelete)) {
+        try {
+          await ApiProxy.request(podUrl, { method: 'DELETE', isJSON: false });
+          await waitForDeletion(podUrl);
+        } catch (e: unknown) {
+          if (!isNotFound(e)) throw e;
+        }
+      }
 
       // 3. Delete the PVC and wait for it to be gone
       const pvcUrl = `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`;
@@ -881,95 +1051,16 @@ export default function MemoryDumpTab({
     const podName = `vol3-${selectedDump}`;
     setAnalysisPodStatus('creating');
 
-    // Build pod spec matching vol3-poc pattern
-    const forensic = getForensicSettings();
-    const initContainers: Array<{
-      name: string;
-      image: string;
-      imagePullPolicy: string;
-      command: string[];
-      volumeMounts: Array<{ name: string; mountPath: string }>;
-    }> = [];
-    const volumes: Array<{
-      name: string;
-      persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
-      emptyDir?: Record<string, never>;
-    }> = [
-      {
-        name: 'memdump',
-        persistentVolumeClaim: {
-          claimName: selectedDump,
-          readOnly: true,
-        },
-      },
-      {
-        name: 'symbols',
-        emptyDir: {},
-      },
-    ];
-    const volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }> = [
-      {
-        name: 'memdump',
-        mountPath: '/dump',
-        readOnly: true,
-      },
-      {
-        name: 'symbols',
-        mountPath: '/usr/local/lib/python3.12/site-packages/volatility3/symbols/linux',
-      },
-    ];
-
-    if (hasKernelInfo) {
-      // Kernel detected via guest agent — add ISF init container to copy pre-built symbols
-      const isfImage = `${forensic.isfRegistry}/${forensic.isfRepo}:${kernelRelease}${forensic.isfSuffix}`;
-      const isfPullPolicy = forensic.isfRegistry.startsWith('localhost') ? 'Never' : 'IfNotPresent';
-      initContainers.push({
-        name: 'isf-init',
-        image: isfImage,
-        imagePullPolicy: isfPullPolicy,
-        command: ['sh', '-c', 'cp /symbols/linux/*.json /vol3-symbols/'],
-        volumeMounts: [{ name: 'symbols', mountPath: '/vol3-symbols' }],
-      });
-    }
+    const pod = buildAnalysisPod({
+      podName,
+      namespace,
+      vmName,
+      pvcName: selectedDump,
+      forensic: getForensicSettings(),
+      kernelRelease: hasKernelInfo ? kernelRelease : undefined,
+    });
 
     try {
-      const pod = {
-        apiVersion: 'v1',
-        kind: 'Pod',
-        metadata: {
-          name: podName,
-          namespace,
-          labels: {
-            app: 'volatility3-analysis',
-            'kubevirt.io/vm': vmName,
-            'kubevirt.io/memory-dump': selectedDump,
-          },
-        },
-        spec: {
-          ...(initContainers.length > 0 ? { initContainers } : {}),
-          containers: [
-            {
-              name: 'vol3',
-              image: forensic.toolboxImage,
-              imagePullPolicy: forensic.toolboxImage.startsWith('localhost')
-                ? 'Never'
-                : 'IfNotPresent',
-              command: ['sleep', 'infinity'],
-              volumeMounts,
-              securityContext: { runAsUser: 0 },
-              env: [...(hasKernelInfo ? [{ name: 'KERNEL_RELEASE', value: kernelRelease }] : [])],
-              resources: {
-                requests: { cpu: '500m', memory: '4Gi' },
-                limits: { cpu: '2', memory: '12Gi' },
-              },
-            },
-          ],
-          volumes,
-          securityContext: { fsGroup: 107 },
-          restartPolicy: 'Never',
-        },
-      };
-
       await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods`, {
         method: 'POST',
         body: JSON.stringify(pod),
@@ -983,15 +1074,27 @@ export default function MemoryDumpTab({
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       if (errMsg.includes('409') || errMsg.includes('already exists')) {
-        setAnalysisPodName(podName);
+        // Reuse the existing pod only if it is ours for this VM and dump
+        let existing: {
+          metadata?: { labels?: Record<string, string> };
+          spec?: { containers?: Array<{ name: string }> };
+        } | null = null;
         try {
-          const existing = await ApiProxy.request(
-            `/api/v1/namespaces/${namespace}/pods/${podName}`
-          );
-          setAnalysisPodContainer(existing?.spec?.containers?.[0]?.name || 'vol3');
+          existing = await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`);
         } catch {
-          /* use default */
+          existing = null;
         }
+        if (!isOwnAnalysisPod(existing, vmName, selectedDump)) {
+          enqueueSnackbar(
+            `A pod named ${podName} already exists but is not the analysis pod for this VM and dump; not using it. Delete or rename it and try again.`,
+            { variant: 'error' }
+          );
+          setAnalysisPodStatus('failed');
+          setAnalysisPodDetail('Name conflict with another pod');
+          return;
+        }
+        setAnalysisPodName(podName);
+        setAnalysisPodContainer(existing?.spec?.containers?.[0]?.name || 'vol3');
         pollAnalysisPod(podName);
       } else {
         enqueueSnackbar(`Failed to create analysis pod: ${safeError(e, 'createAnalysisPod')}`, {

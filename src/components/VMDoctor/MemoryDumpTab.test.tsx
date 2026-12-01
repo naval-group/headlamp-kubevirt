@@ -16,7 +16,12 @@ vi.mock('../../utils/featureGates', () => ({ isFeatureGateEnabled: () => hotplug
 vi.mock('./PodExecTerminal', () => ({ default: () => null }));
 vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
 
-import MemoryDumpTab, { waitForDeletion } from './MemoryDumpTab';
+import { defaultForensicSettings } from '../../utils/pluginSettings';
+import MemoryDumpTab, {
+  buildAnalysisPod,
+  isOwnAnalysisPod,
+  waitForDeletion,
+} from './MemoryDumpTab';
 
 const NS = 'tenant-a';
 const VM = 'vm-a';
@@ -42,6 +47,12 @@ function defaultHandler(url: string): any {
 }
 
 const vmiData = { status: { phase: 'Running' } };
+const ownPod = {
+  metadata: {
+    name: `vol3-${PVC}`,
+    labels: { app: 'volatility3-analysis', 'kubevirt.io/vm': VM, 'kubevirt.io/memory-dump': PVC },
+  },
+};
 const tab = () => (
   <SnackbarProvider>
     <MemoryDumpTab vmName={VM} namespace={NS} vmiData={vmiData} />
@@ -110,7 +121,7 @@ describe('MemoryDumpTab', () => {
       }
       if (opts?.method === 'PUT') return {};
       if (deleted.has(url)) throw Object.assign(new Error('404 not found'), { status: 404 });
-      if (url.endsWith(`/pods/vol3-${PVC}`)) return { metadata: { name: `vol3-${PVC}` } };
+      if (url.endsWith(`/pods/vol3-${PVC}`)) return ownPod;
       return defaultHandler(url);
     };
     render(tab());
@@ -158,4 +169,64 @@ describe('waitForDeletion', () => {
     await vi.advanceTimersByTimeAsync(5000);
     await check;
   });
+});
+
+describe('analysis pod', () => {
+  const pod = buildAnalysisPod({
+    podName: `vol3-${PVC}`,
+    namespace: NS,
+    vmName: VM,
+    pvcName: PVC,
+    forensic: { ...defaultForensicSettings, toolboxImage: 'registry-a.example/tools/vol3:1' },
+    kernelRelease: '6.1.0-1-amd64',
+  });
+
+  it('is hardened: no SA token, no privilege escalation, no capabilities, non-root', () => {
+    expect(pod.spec.automountServiceAccountToken).toBe(false);
+    expect(pod.spec.securityContext).toMatchObject({ runAsNonRoot: true, runAsUser: 107 });
+    for (const c of [...pod.spec.containers, ...(pod.spec.initContainers || [])]) {
+      expect(c.securityContext).toEqual({
+        allowPrivilegeEscalation: false,
+        capabilities: { drop: ['ALL'] },
+      });
+    }
+  });
+
+  it('uses the configured images and mounts the dump read-only', () => {
+    expect(pod.spec.containers[0].image).toBe('registry-a.example/tools/vol3:1');
+    expect(pod.spec.initContainers?.[0].image).toBe(
+      `${defaultForensicSettings.isfRegistry}/${defaultForensicSettings.isfRepo}:6.1.0-1-amd64${defaultForensicSettings.isfSuffix}`
+    );
+    expect(pod.spec.volumes[0].persistentVolumeClaim).toEqual({ claimName: PVC, readOnly: true });
+  });
+
+  it('is only recognised as ours with matching labels', () => {
+    expect(isOwnAnalysisPod(pod, VM, PVC)).toBe(true);
+    expect(isOwnAnalysisPod(ownPod, VM, PVC)).toBe(true);
+    expect(isOwnAnalysisPod({ metadata: { labels: { app: 'other' } } }, VM, PVC)).toBe(false);
+    expect(isOwnAnalysisPod(ownPod, 'vm-b', PVC)).toBe(false);
+    expect(isOwnAnalysisPod(null, VM, PVC)).toBe(false);
+  });
+
+  it('does not delete a foreign pod that has the predictable name', async () => {
+    const deleted = new Set<string>();
+    handler = (url, opts) => {
+      if (opts?.method === 'DELETE') {
+        deleted.add(url);
+        return {};
+      }
+      if (opts?.method === 'PUT') return {};
+      if (deleted.has(url)) throw Object.assign(new Error('404 not found'), { status: 404 });
+      if (url.endsWith(`/pods/vol3-${PVC}`))
+        return { metadata: { name: `vol3-${PVC}`, labels: {} } };
+      return defaultHandler(url);
+    };
+    render(tab());
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete dump' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.getByText(`Deleted ${PVC}`)).toBeInTheDocument(), {
+      timeout: 6000,
+    });
+    expect(calls((u, o) => u.endsWith(`/pods/vol3-${PVC}`) && o?.method === 'DELETE')).toBe(0);
+  }, 10000);
 });
