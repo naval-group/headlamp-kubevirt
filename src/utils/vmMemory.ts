@@ -6,8 +6,9 @@
  * when they are not set. With hugepages, the pod gets hugepages equal to the smaller of guest and
  * requests.memory, and any requests.memory above the guest is added as ordinary pod memory.
  *
- * The forms therefore read and write only `memory.guest`. Older VMs that only set
- * `resources.requests.memory` (or limits) are read from there, and saving writes `memory.guest`.
+ * The forms therefore read and write `memory.guest`. Older VMs that only set
+ * `resources.requests.memory` (or limits) are read from there, and saving writes `memory.guest`
+ * (see `withGuestMemory` for what happens to their requests and limits).
  */
 
 export type MemoryUnit = 'Mi' | 'Gi';
@@ -81,30 +82,100 @@ export function hugepagesMemoryError(
 }
 
 /**
- * Validation message when memory.guest is above resources.limits.memory, which KubeVirt rejects
- * ("memory.guest must be equal to or less than the memory limit"). The form does not change
- * resources, so the limit has to be raised or removed in the YAML.
+ * Validation message when memory.guest is above resources.limits.memory. KubeVirt accepts the
+ * VM, but the guest is OOM-killed once it uses more than the limit. The form only moves a limit
+ * that matched the guest memory, so any other limit has to be raised or removed in the YAML.
  */
 export function memoryLimitError(domain: DomainMemorySpec | undefined): string | null {
-  const guest = quantityToBytes(domain?.memory?.guest);
+  const guest = domain?.memory?.guest;
+  const guestBytes = quantityToBytes(guest);
   const limit = domain?.resources?.limits?.memory;
   const limitBytes = quantityToBytes(limit);
-  if (guest === null || limitBytes === null || guest <= limitBytes) return null;
-  return `Memory is above resources.limits.memory (${limit}); raise or remove the limit in the YAML`;
+  if (guestBytes === null || limitBytes === null || guestBytes <= limitBytes) return null;
+  return (
+    `Guest memory ${guest} is above the memory limit ${limit} (resources.limits.memory): ` +
+    `the VM would be killed when the guest uses more than ${limit}. ` +
+    `Lower the memory, or raise or remove the limit in the YAML.`
+  );
+}
+
+/** Validation message when the memory request is above the memory limit (Kubernetes rejects it). */
+export function memoryRequestError(domain: DomainMemorySpec | undefined): string | null {
+  const request = domain?.resources?.requests?.memory;
+  const limit = domain?.resources?.limits?.memory;
+  const requestBytes = quantityToBytes(request);
+  const limitBytes = quantityToBytes(limit);
+  if (requestBytes === null || limitBytes === null || requestBytes <= limitBytes) return null;
+  return (
+    `The memory request ${request} (resources.requests.memory) is above the memory limit ` +
+    `${limit} (resources.limits.memory). Change them in the YAML.`
+  );
+}
+
+/** Why the VM's memory settings cannot be saved, or null when they can. */
+export function vmMemoryError(domain: DomainMemorySpec | undefined): string | null {
+  return (
+    hugepagesMemoryError(domain?.memory?.guest, domain?.memory?.hugepages?.pageSize) ||
+    memoryLimitError(domain) ||
+    memoryRequestError(domain)
+  );
+}
+
+function sameQuantity(a: string | undefined, b: string | undefined): boolean {
+  const x = quantityToBytes(a);
+  return x !== null && x === quantityToBytes(b);
 }
 
 /**
  * Return a copy of `domain` with `memory.guest` set (or removed when `guest` is empty).
- * Other memory settings (hugepages, maxGuest) and `resources` are left as they are.
+ * Other memory settings (hugepages, maxGuest) are left as they are.
+ *
+ * When setting a value, the memory request and limit are decided from `original`, the domain as
+ * it was when editing started (defaults to `domain`). Deciding from the half-edited value would
+ * let an intermediate value (e.g. 2Gi -> 3Gi -> 4Gi with the arrow keys) match a limit by
+ * chance and carry it along.
+ * - an older VM sized by `resources.requests.memory` (no `memory.guest`) has that request
+ *   removed, as `memory.guest` now sizes the guest and KubeVirt derives the request from it;
+ * - otherwise a `resources.requests.memory` equal to the original guest memory follows it;
+ * - a `resources.limits.memory` equal to the original guest memory follows it, so the VM keeps
+ *   its QoS class (dedicated CPU placement needs Guaranteed);
+ * - any other request or limit keeps its original value (`vmMemoryError` reports a guest above
+ *   the limit).
+ * A request or limit no longer present in `domain` (e.g. resources cleared) is not added back.
  */
 export function withGuestMemory<T extends DomainMemorySpec>(
   domain: T,
-  guest: string | undefined
+  guest: string | undefined,
+  original: DomainMemorySpec | undefined = domain
 ): T {
   const memory = { ...(domain?.memory || {}) };
   if (guest) memory.guest = guest;
   else delete memory.guest;
   const next = { ...domain, memory } as T;
   if (Object.keys(memory).length === 0) delete next.memory;
+  if (!guest || !domain?.resources) return next;
+
+  const base = original || domain;
+  const baseGuest = getGuestMemory(base);
+  const baseRequest = base.resources?.requests?.memory;
+  const baseLimit = base.resources?.limits?.memory;
+  const requests = { ...(domain.resources.requests || {}) };
+  const limits = { ...(domain.resources.limits || {}) };
+
+  if (!base.memory?.guest) delete requests.memory;
+  else if (requests.memory !== undefined && baseRequest !== undefined) {
+    requests.memory = sameQuantity(baseRequest, baseGuest) ? guest : baseRequest;
+  }
+  if (limits.memory !== undefined && baseLimit !== undefined) {
+    limits.memory = sameQuantity(baseLimit, baseGuest) ? guest : baseLimit;
+  }
+
+  const resources: NonNullable<DomainMemorySpec['resources']> = { ...domain.resources };
+  if (Object.keys(requests).length) resources.requests = requests;
+  else delete resources.requests;
+  if (Object.keys(limits).length) resources.limits = limits;
+  else delete resources.limits;
+  next.resources = resources;
+  if (Object.keys(resources).length === 0) delete next.resources;
   return next;
 }

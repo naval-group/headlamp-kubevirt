@@ -48,6 +48,7 @@ import {
   getGuestMemory,
   hugepagesMemoryError,
   memoryLimitError,
+  memoryRequestError,
   MemoryUnit,
   toFormMemory,
   withGuestMemory,
@@ -673,7 +674,9 @@ export default function VMFormFull({
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
   const memoryHugepagesError = hugepagesMemoryError(guestMemory, hugepages);
   const memoryError =
-    memoryHugepagesError || memoryLimitError(resource.spec?.template?.spec?.domain);
+    memoryHugepagesError ||
+    memoryLimitError(resource.spec?.template?.spec?.domain) ||
+    memoryRequestError(resource.spec?.template?.spec?.domain);
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
   // Performance
@@ -1294,11 +1297,29 @@ export default function VMFormFull({
     }
   };
 
+  // The domain as it was when the form opened: withGuestMemory decides which memory request and
+  // limit follow the guest memory from it, not from the half-edited value
+  const initialDomainRef = React.useRef(resource.spec?.template?.spec?.domain);
+
   const handleCustomMemoryChange = (value: string, unit: MemoryUnit) => {
     const amount = parseInt(value);
     if (!isNaN(amount) && amount > 0) {
-      const domain = resource.spec?.template?.spec?.domain || {};
-      updateDomain({ memory: withGuestMemory(domain, `${amount}${unit}`).memory });
+      // Replace the whole domain: a request or limit that withGuestMemory removed must go too
+      const domain = withGuestMemory(
+        resource.spec?.template?.spec?.domain || {},
+        `${amount}${unit}`,
+        initialDomainRef.current
+      );
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          template: {
+            ...resource.spec?.template,
+            spec: { ...resource.spec?.template?.spec, domain },
+          },
+        },
+      });
     }
   };
 
@@ -3027,8 +3048,8 @@ export default function VMFormFull({
         </Accordion>
       )}
 
-      {/* Resources Section */}
-      <Accordion sx={{ borderLeft: '3px solid #9c27b0' }}>
+      {/* Resources Section (open when the memory settings cannot be saved, to show why) */}
+      <Accordion defaultExpanded={!!memoryError} sx={{ borderLeft: '3px solid #9c27b0' }}>
         <AccordionSummary
           expandIcon={<Icon icon="mdi:chevron-down" />}
           sx={{ bgcolor: 'rgba(156, 39, 176, 0.06)' }}
