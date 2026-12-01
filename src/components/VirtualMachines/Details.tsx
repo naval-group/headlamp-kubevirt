@@ -53,7 +53,7 @@ import VMMetrics from './Metrics';
 import MigrateVolumeDialog from './MigrateVolumeDialog';
 import ResolveVolumeMigrationDialog from './ResolveVolumeMigrationDialog';
 import VirtualMachine from './VirtualMachine';
-import VMFormWrapper from './VMFormWrapper';
+import VMFormWrapper, { validateVM } from './VMFormWrapper';
 import { getVMStatusConfig } from './VMStatusChip';
 
 /** Local alias for backward compat with references in this file */
@@ -2031,7 +2031,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           initialResource={vmItem.jsonData}
           editMode
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       {vmItem && showLaunchLikeThis && (
@@ -2042,7 +2042,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           resourceClass={VirtualMachine}
           initialResource={buildLaunchTemplate(vmItem.jsonData)}
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       <VMDoctorDialog

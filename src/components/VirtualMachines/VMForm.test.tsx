@@ -142,8 +142,8 @@ describe('VMForm', () => {
       const updated = onChange.mock.calls[0][0];
       // Guest memory is the field KubeVirt sizes the VM from (and hot-plugs)
       expect(updated.spec.template.spec.domain.memory.guest).toBe('16Gi');
-      // Existing resources are left untouched (the form never adds or removes them)
-      expect(updated.spec.template.spec.domain.resources.requests.memory).toBe('4Gi');
+      // The old requests.memory sizing is removed, so it cannot disagree with the guest memory
+      expect(updated.spec.template.spec.domain.resources?.requests?.memory).toBeUndefined();
     });
 
     it('shows memory.guest and keeps hugepages when updating it', () => {
