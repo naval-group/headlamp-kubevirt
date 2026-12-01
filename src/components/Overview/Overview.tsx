@@ -23,6 +23,7 @@ import { formatBytes, PvcSizes, pvcSizes, vmStorageTotal } from '../../utils/vmS
 import MetricsEndpointConfig from '../common/MetricsEndpointConfig';
 import VirtualMachineInstanceMigration from '../Migrations/VirtualMachineInstanceMigration';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
+import { vmStatusBucket } from './overviewCounts';
 
 type PromResult = PrometheusQueryResult['data']['result'][number];
 
@@ -322,25 +323,7 @@ export default function VirtualizationOverview() {
     const counts = { total: vms.length, running: 0, stopped: 0, error: 0, migrating: 0, paused: 0 };
 
     vms.forEach(vm => {
-      try {
-        const status = vm.status?.printableStatus?.toLowerCase();
-
-        if (status === 'running') {
-          counts.running++;
-        } else if (status === 'stopped' || status === 'halted') {
-          counts.stopped++;
-        } else if (status === 'paused') {
-          counts.paused++;
-        } else if (status === 'migrating') {
-          counts.migrating++;
-        } else if (status?.includes('error') || status?.includes('failed')) {
-          counts.error++;
-        } else {
-          counts.stopped++;
-        }
-      } catch (e) {
-        counts.stopped++;
-      }
+      counts[vmStatusBucket(vm.status?.printableStatus)]++;
     });
 
     return counts;
