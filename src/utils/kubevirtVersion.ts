@@ -294,11 +294,31 @@ export function detectKubeVirtCapabilities(): Promise<KubeVirtCapabilities> {
   return runDetection(++detectionRun, 0);
 }
 
-async function runDetection(run: number, attempt: number): Promise<KubeVirtCapabilities> {
+async function runDetection(
+  run: number,
+  attempt: number,
+  previous?: { version: string; features: KubeVirtCapabilities['features'] }
+): Promise<KubeVirtCapabilities> {
   const request = makeRequester();
-  const [version, features] = await Promise.all([detectVersion(request), detectFeatures(request)]);
+  const [detectedVersion, detected] = await Promise.all([
+    detectVersion(request),
+    detectFeatures(request),
+  ]);
   // The user switched cluster while detecting: a newer detection owns the cache
   if (run !== detectionRun) return cached;
+
+  // Within one run, keep what an earlier attempt found: a retry only fills in what failed
+  const version = detectedVersion || previous?.version || '';
+  const features = { ...detected };
+  if (previous) {
+    for (const key of Object.keys(features) as Array<keyof typeof features>) {
+      features[key] = features[key] || previous.features[key];
+    }
+  }
+  publish(version, features);
+
+  // Some requests failed in a way that may go away (e.g. 502 right after login): what answered
+  // is already shown; retry in the background for the rest
   if (request.transientFailure && attempt < MAX_RETRIES) {
     console.debug(
       `[kubevirt] Cluster API not answering yet (attempt ${attempt + 1}/${MAX_RETRIES}), ` +
@@ -307,9 +327,12 @@ async function runDetection(run: number, attempt: number): Promise<KubeVirtCapab
     await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
     // The user switched cluster while waiting: a newer detection owns the cache
     if (run !== detectionRun) return cached;
-    return runDetection(run, attempt + 1);
+    return runDetection(run, attempt + 1, { version, features });
   }
+  return cached;
+}
 
+function publish(version: string, features: KubeVirtCapabilities['features']): void {
   const semver = parseSemver(version);
 
   // Determine level: if containerPath field exists, it's 1.8+
@@ -332,7 +355,6 @@ async function runDetection(run: number, attempt: number): Promise<KubeVirtCapab
     features,
   });
   notify();
-  return cached;
 }
 
 /** Re-detect capabilities if the cluster shown changed since the last detection. */

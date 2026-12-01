@@ -250,6 +250,49 @@ describe('detectKubeVirtCapabilities', () => {
     }
   });
 
+  it('shows what answered at once and fills in the rest from later attempts', async () => {
+    vi.useFakeTimers();
+    try {
+      const openApi = () =>
+        Promise.resolve({
+          components: { schemas: { 'io.kubevirt.v1.VirtualMachine': VM_SCHEMA } },
+        });
+      // pool.kubevirt.io answers; the VM schema fails with 502 (e.g. a broken backend)
+      serve({
+        '/apis/pool.kubevirt.io': discovery('v1beta1'),
+        '/apis/kubevirt.io': discovery('v1'),
+        '/openapi/v3/apis/kubevirt.io/v1': badGateway,
+      });
+      const pending = detectKubeVirtCapabilities();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Published without waiting for the retries
+      expect(getKubeVirtCapabilities().resolved).toBe(true);
+      expect(getKubeVirtCapabilities().features.vmPool).toBe(true);
+      expect(getKubeVirtCapabilities().features.containerPath).toBe(false);
+
+      // Next attempt: the schema answers, pool fails; pool stays true from the first attempt
+      serve({
+        '/apis/pool.kubevirt.io': badGateway,
+        '/apis/kubevirt.io': discovery('v1'),
+        '/openapi/v3/apis/kubevirt.io/v1': openApi,
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getKubeVirtCapabilities().features.containerPath).toBe(true);
+      expect(getKubeVirtCapabilities().features.vmPool).toBe(true);
+
+      serve({
+        '/apis/pool.kubevirt.io': discovery('v1beta1'),
+        '/apis/kubevirt.io': discovery('v1'),
+        '/openapi/v3/apis/kubevirt.io/v1': openApi,
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not wait when KubeVirt is not installed (404)', async () => {
     serve({});
 
