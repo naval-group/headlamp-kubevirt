@@ -298,7 +298,10 @@ export default function CreateTemplateWizard({
       });
       onClose();
     } catch (err) {
-      enqueueSnackbar(safeError('Failed to create template', err), { variant: 'error' });
+      enqueueSnackbar(
+        `Failed to ${isEdit ? 'update' : 'create'} template: ${safeError(err, 'template-save')}`,
+        { variant: 'error' }
+      );
     } finally {
       setCreating(false);
     }
