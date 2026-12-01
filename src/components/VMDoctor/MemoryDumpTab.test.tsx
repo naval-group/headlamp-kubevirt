@@ -64,4 +64,14 @@ describe('MemoryDumpTab', () => {
     expect(calls(u => u.endsWith(`/virtualmachines/${VM}`))).toBe(1);
     expect(calls(u => u.endsWith('/persistentvolumeclaims'))).toBe(1);
   });
+
+  it('keeps a stable hook order when the HotplugVolumes gate changes', async () => {
+    hotplug = false;
+    const { rerender, getByText } = render(tab());
+    expect(getByText(/HotplugVolumes/)).toBeInTheDocument();
+    hotplug = true;
+    expect(() => rerender(tab())).not.toThrow();
+    hotplug = false;
+    expect(() => rerender(tab())).not.toThrow();
+  });
 });

@@ -1038,15 +1038,6 @@ export default function MemoryDumpTab({
     };
   }, []);
 
-  if (!hotplugEnabled) {
-    return (
-      <Alert severity="warning" icon={<Icon icon="mdi:memory" />}>
-        Memory Dump requires the <strong>HotplugVolumes</strong> feature gate to be enabled in
-        KubeVirt configuration.
-      </Alert>
-    );
-  }
-
   const isInProgress = dumpStatus?.phase === 'InProgress';
   const selectedDumpPVC = dumpPVCs.find(d => d.name === selectedDump);
   const selectedIsCompleted = selectedDumpPVC?.isActive
@@ -1059,6 +1050,17 @@ export default function MemoryDumpTab({
   useEffect(() => {
     if (showTerminal && !terminalEverOpened) setTerminalEverOpened(true);
   }, [showTerminal, terminalEverOpened]);
+
+  // All hooks must run before this early return (hook order must not depend on
+  // the feature gate, which can change when switching cluster).
+  if (!hotplugEnabled) {
+    return (
+      <Alert severity="warning" icon={<Icon icon="mdi:memory" />}>
+        Memory Dump requires the <strong>HotplugVolumes</strong> feature gate to be enabled in
+        KubeVirt configuration.
+      </Alert>
+    );
+  }
 
   // ─── Sidebar: Dump PVC item ──────────────────────────────────────
   const renderDumpItem = (dump: DumpPVC) => {
