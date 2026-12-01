@@ -2,6 +2,7 @@ import { Icon } from '@iconify/react';
 import {
   Alert,
   Box,
+  Button,
   Chip,
   Divider,
   FormControlLabel,
@@ -18,6 +19,7 @@ import React, { useMemo } from 'react';
 import useResourceEditor from '../../hooks/useResourceEditor';
 import FormSection from '../common/FormSection';
 import MandatoryTextField from '../common/MandatoryTextField';
+import { parseNADConfig, RESOURCE_NAME_ANNOTATION, validateNAD } from './nadConfig';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /** Permissive record type for building Kubernetes resource objects with deep nesting */
@@ -68,6 +70,12 @@ const CNI_TYPES = [
     description: 'SR-IOV Virtual Function passthrough',
     icon: 'mdi:lightning-bolt',
   },
+  {
+    value: 'ovs',
+    label: 'OVS',
+    description: 'Open vSwitch bridge port (ovs-cni)',
+    icon: 'mdi:swap-horizontal',
+  },
   { value: 'ptp', label: 'PTP', description: 'Point-to-point veth pair', icon: 'mdi:connection' },
   {
     value: 'tap',
@@ -93,16 +101,13 @@ export default function NADForm({
   editMode = false,
   showErrors = false,
 }: NADFormProps) {
-  const { updateMetadata } = useResourceEditor(resource, onChange);
+  const { updateMetadata, updateAnnotations } = useResourceEditor(resource, onChange);
 
-  // Parse the config JSON string into a working object
-  const config = useMemo(() => {
-    try {
-      return JSON.parse(resource?.spec?.config || '{}');
-    } catch {
-      return { cniVersion: '0.3.1', type: 'bridge', ipam: {} };
-    }
-  }, [resource?.spec?.config]);
+  // Parse the config JSON string into a working object. A config the form cannot represent
+  // (invalid JSON, a plugin chain, an unknown type) is shown read-only and never rewritten.
+  const parsed = useMemo(() => parseNADConfig(resource?.spec?.config), [resource?.spec?.config]);
+  const config: KubeResourceBuilder = parsed.config || {};
+  const errors = showErrors ? validateNAD(resource) : [];
 
   // Update the CNI config and serialize back to spec.config
   const updateConfig = (updates: KubeResourceBuilder) => {
@@ -122,6 +127,17 @@ export default function NADForm({
     updateConfig({ ipam: { ...config.ipam, ...updates } });
   };
 
+  const resourceName: string = resource.metadata?.annotations?.[RESOURCE_NAME_ANNOTATION] || '';
+  const updateResourceName = (value: string) => {
+    const annotations = { ...(resource.metadata?.annotations || {}) };
+    if (value) {
+      annotations[RESOURCE_NAME_ANNOTATION] = value;
+    } else {
+      delete annotations[RESOURCE_NAME_ANNOTATION];
+    }
+    updateAnnotations(annotations);
+  };
+
   // Handle CNI type change — reset type-specific fields, keep common ones
   const handleCNITypeChange = (newType: string) => {
     const base: KubeResourceBuilder = {
@@ -130,6 +146,10 @@ export default function NADForm({
       type: newType,
       ipam: config.ipam || {},
     };
+    // Generic CNI keys that are not specific to one plugin type
+    for (const key of ['dns', 'capabilities', 'args']) {
+      if (config[key] !== undefined) base[key] = config[key];
+    }
     // Set sensible defaults per type
     switch (newType) {
       case 'bridge':
@@ -164,33 +184,45 @@ export default function NADForm({
   const ipamType =
     !config.ipam || Object.keys(config.ipam).length === 0 ? 'none' : config.ipam.type || 'none';
 
-  return (
-    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-      {/* Basic Information */}
-      <FormSection icon="mdi:information-outline" title="Basic Information" color="other">
-        <Grid item xs={12} md={4}>
-          <MandatoryTextField
-            fullWidth
-            label="Name"
-            value={resource.metadata?.name || ''}
-            onChange={e => updateMetadata('name', e.target.value)}
-            showErrors={showErrors}
-            helperText={editMode ? 'Name cannot be changed' : 'Network attachment definition name'}
-            placeholder="my-network"
-            disabled={editMode}
-          />
-        </Grid>
-        <Grid item xs={12} md={4}>
-          <MandatoryTextField
-            fullWidth
-            label="Namespace"
-            value={resource.metadata?.namespace || 'default'}
-            onChange={e => updateMetadata('namespace', e.target.value)}
-            showErrors={showErrors}
-            helperText={editMode ? 'Namespace cannot be changed' : 'Kubernetes namespace'}
-            disabled={editMode}
-          />
-        </Grid>
+  const errorsAlert = errors.length > 0 && (
+    <Alert severity="warning" icon={<Icon icon="mdi:alert-circle-outline" />}>
+      <Typography variant="body2" sx={{ fontWeight: 'bold' }}>
+        Fix these before saving:
+      </Typography>
+      <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
+        {errors.map(err => (
+          <li key={err}>{err}</li>
+        ))}
+      </Box>
+    </Alert>
+  );
+
+  const basicInfo = (
+    <FormSection icon="mdi:information-outline" title="Basic Information" color="other">
+      <Grid item xs={12} md={4}>
+        <MandatoryTextField
+          fullWidth
+          label="Name"
+          value={resource.metadata?.name || ''}
+          onChange={e => updateMetadata('name', e.target.value)}
+          showErrors={showErrors}
+          helperText={editMode ? 'Name cannot be changed' : 'Network attachment definition name'}
+          placeholder="my-network"
+          disabled={editMode}
+        />
+      </Grid>
+      <Grid item xs={12} md={4}>
+        <MandatoryTextField
+          fullWidth
+          label="Namespace"
+          value={resource.metadata?.namespace || 'default'}
+          onChange={e => updateMetadata('namespace', e.target.value)}
+          showErrors={showErrors}
+          helperText={editMode ? 'Namespace cannot be changed' : 'Kubernetes namespace'}
+          disabled={editMode}
+        />
+      </Grid>
+      {!parsed.unsupportedReason && (
         <Grid item xs={12} md={4}>
           <TextField
             fullWidth
@@ -207,7 +239,30 @@ export default function NADForm({
             <MenuItem value="1.1.0">1.1.0</MenuItem>
           </TextField>
         </Grid>
-      </FormSection>
+      )}
+    </FormSection>
+  );
+
+  if (parsed.unsupportedReason) {
+    return (
+      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+        {errorsAlert}
+        {basicInfo}
+        <FormSection icon="mdi:code-json" title="CNI Configuration" color="network" noGrid>
+          <Alert severity="info" icon={<Icon icon="mdi:information-outline" />} sx={{ mb: 2 }}>
+            The form cannot edit this configuration because {parsed.unsupportedReason}. It is shown
+            read-only and will be saved unchanged. Use the Editor tab to change it.
+          </Alert>
+          <ReadOnlyJson value={parsed.config ?? resource?.spec?.config} />
+        </FormSection>
+      </Box>
+    );
+  }
+
+  return (
+    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      {errorsAlert}
+      {basicInfo}
 
       {/* CNI Plugin Type Selection */}
       <FormSection icon="mdi:network-outline" title="Network Type" color="network" noGrid>
@@ -266,8 +321,37 @@ export default function NADForm({
         noGrid
       >
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 3, mt: -1 }}>
-          <Chip label={config.type || 'bridge'} size="small" color="primary" />
+          <Chip label={config.type || 'none selected'} size="small" color="primary" />
         </Box>
+
+        <Grid container spacing={3} sx={{ mb: 3 }}>
+          <Grid item xs={12} md={6}>
+            {config.type === 'sriov' ? (
+              <MandatoryTextField
+                fullWidth
+                label="Resource Name"
+                value={resourceName}
+                onChange={e => updateResourceName(e.target.value.trim())}
+                showErrors={showErrors}
+                errorMessage="SR-IOV needs the device plugin resource name"
+                helperText={`SR-IOV device plugin resource (${RESOURCE_NAME_ANNOTATION} annotation)`}
+                placeholder="intel.com/sriov_netdevice"
+              />
+            ) : (
+              <TextField
+                fullWidth
+                label="Resource Name"
+                value={resourceName}
+                onChange={e => updateResourceName(e.target.value.trim())}
+                helperText={
+                  config.type === 'ovs'
+                    ? `Optional: ovs-cni.network.kubevirt.io/<bridge> schedules pods only on nodes with the bridge (${RESOURCE_NAME_ANNOTATION})`
+                    : `Optional device plugin resource requested by pods on this network (${RESOURCE_NAME_ANNOTATION})`
+                }
+              />
+            )}
+          </Grid>
+        </Grid>
 
         {config.type === 'bridge' && <BridgeFields config={config} updateConfig={updateConfig} />}
         {config.type === 'macvlan' && <MacvlanFields config={config} updateConfig={updateConfig} />}
@@ -277,6 +361,9 @@ export default function NADForm({
           <HostDeviceFields config={config} updateConfig={updateConfig} />
         )}
         {config.type === 'sriov' && <SriovFields config={config} updateConfig={updateConfig} />}
+        {config.type === 'ovs' && (
+          <OvsFields config={config} updateConfig={updateConfig} showErrors={showErrors} />
+        )}
         {config.type === 'ptp' && <PtpFields config={config} updateConfig={updateConfig} />}
         {config.type === 'tap' && <TapFields config={config} updateConfig={updateConfig} />}
       </FormSection>
@@ -288,27 +375,37 @@ export default function NADForm({
         color="network"
         noGrid
       >
-        <TextField
-          fullWidth
-          select
-          label="IPAM Type"
-          value={ipamType}
-          onChange={e => handleIPAMTypeChange(e.target.value)}
-          sx={{ mb: 3 }}
-        >
-          {IPAM_TYPES.map(ipam => (
-            <MenuItem key={ipam.value} value={ipam.value}>
-              <Box>
-                <Typography variant="body2">{ipam.label}</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {ipam.description}
-                </Typography>
-              </Box>
-            </MenuItem>
-          ))}
-        </TextField>
+        {parsed.ipamUnsupportedReason ? (
+          <>
+            <Alert severity="info" icon={<Icon icon="mdi:information-outline" />} sx={{ mb: 2 }}>
+              The form cannot edit this IPAM configuration because {parsed.ipamUnsupportedReason}.
+              It is shown read-only and will be saved unchanged. Use the Editor tab to change it.
+            </Alert>
+            <ReadOnlyJson value={config.ipam} />
+          </>
+        ) : (
+          <TextField
+            fullWidth
+            select
+            label="IPAM Type"
+            value={ipamType}
+            onChange={e => handleIPAMTypeChange(e.target.value)}
+            sx={{ mb: 3 }}
+          >
+            {IPAM_TYPES.map(ipam => (
+              <MenuItem key={ipam.value} value={ipam.value}>
+                <Box>
+                  <Typography variant="body2">{ipam.label}</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {ipam.description}
+                  </Typography>
+                </Box>
+              </MenuItem>
+            ))}
+          </TextField>
+        )}
 
-        {ipamType === 'none' && (
+        {!parsed.ipamUnsupportedReason && ipamType === 'none' && (
           <Alert severity="info" icon={<Icon icon="mdi:information-outline" />}>
             L2 only networking — no IP address management. Suitable for bridge networks where the
             guest handles its own IP configuration.
@@ -326,6 +423,27 @@ export default function NADForm({
 
         {ipamType === 'static' && <StaticIPAM config={config} updateConfig={updateConfig} />}
       </FormSection>
+    </Box>
+  );
+}
+
+function ReadOnlyJson({ value }: { value: unknown }) {
+  return (
+    <Box
+      component="pre"
+      data-testid="nad-readonly-config"
+      sx={{
+        p: 2,
+        bgcolor: 'action.hover',
+        borderRadius: 1,
+        overflow: 'auto',
+        maxHeight: 400,
+        fontSize: '0.85rem',
+        fontFamily: 'monospace',
+        m: 0,
+      }}
+    >
+      {typeof value === 'string' ? value : JSON.stringify(value, null, 2)}
     </Box>
   );
 }
@@ -925,6 +1043,64 @@ function SriovFields({
   );
 }
 
+function OvsFields({
+  config,
+  updateConfig,
+  showErrors,
+}: {
+  config: KubeResourceBuilder;
+  updateConfig: (u: KubeResourceBuilder) => void;
+  showErrors: boolean;
+}) {
+  return (
+    <Grid container spacing={3}>
+      <Grid item xs={12}>
+        <Alert severity="info" variant="outlined">
+          Requires ovs-cni (e.g. from cluster-network-addons-operator) and the OVS bridge on every
+          node that runs these VMs.
+        </Alert>
+      </Grid>
+      <Grid item xs={12} md={4}>
+        <MandatoryTextField
+          fullWidth
+          label="OVS Bridge"
+          value={config.bridge || ''}
+          onChange={e => updateConfig({ bridge: e.target.value || undefined })}
+          showErrors={showErrors}
+          helperText="Name of the Open vSwitch bridge on the host"
+          placeholder="br1"
+        />
+      </Grid>
+      <Grid item xs={12} md={4}>
+        <TextField
+          fullWidth
+          label="VLAN Tag"
+          value={config.vlan ?? ''}
+          onChange={e => {
+            const val = e.target.value;
+            updateConfig({ vlan: val === '' ? undefined : parseInt(val) });
+          }}
+          inputProps={{ type: 'number', min: 0, max: 4094 }}
+          helperText="Access VLAN (0-4094, blank = untagged)"
+        />
+      </Grid>
+      <Grid item xs={12} md={4}>
+        <TextField
+          fullWidth
+          label="MTU"
+          value={config.mtu ?? ''}
+          onChange={e => {
+            const val = e.target.value;
+            updateConfig({ mtu: val === '' ? undefined : parseInt(val) || undefined });
+          }}
+          inputProps={{ type: 'number', min: 0 }}
+          helperText="Blank = bridge default"
+        />
+      </Grid>
+    </Grid>
+  );
+}
+
 function PtpFields({
   config,
   updateConfig,
@@ -1073,12 +1249,15 @@ function HostLocalIPAM({
   config: KubeResourceBuilder;
   updateConfig: (u: KubeResourceBuilder) => void;
 }) {
-  const ranges = config.ipam?.ranges?.[0] || [{ subnet: '' }];
+  // host-local "ranges" is a list of range sets (one per address family for dual-stack); keep
+  // every set, not just the first.
+  const rangeSets: Record<string, unknown>[][] =
+    config.ipam?.ranges?.length > 0 ? config.ipam.ranges : [[{ subnet: '' }]];
   const routes = config.ipam?.routes || [];
 
-  const updateRanges = (newRanges: Record<string, unknown>[]) => {
+  const updateRangeSets = (newSets: Record<string, unknown>[][]) => {
     updateConfig({
-      ipam: { ...config.ipam, ranges: [newRanges] },
+      ipam: { ...config.ipam, ranges: newSets },
     });
   };
 
@@ -1091,97 +1270,130 @@ function HostLocalIPAM({
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
       {/* Ranges */}
-      <Box>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2 }}>
-          <Typography variant="subtitle2">Subnet Ranges</Typography>
-          <Tooltip title="Add range">
-            <IconButton
-              size="small"
-              color="primary"
-              onClick={() => updateRanges([...ranges, { subnet: '' }])}
+      {rangeSets.map((ranges, setIdx) => {
+        const updateRanges = (newRanges: Record<string, unknown>[]) =>
+          updateRangeSets(rangeSets.map((set, i) => (i === setIdx ? newRanges : set)));
+        return (
+          <Box key={setIdx}>
+            <Box
+              sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2 }}
             >
-              <Icon icon="mdi:plus-circle" />
-            </IconButton>
-          </Tooltip>
-        </Box>
+              <Typography variant="subtitle2">
+                {rangeSets.length > 1 ? `Subnet Ranges (set ${setIdx + 1})` : 'Subnet Ranges'}
+              </Typography>
+              <Box>
+                {rangeSets.length > 1 && (
+                  <Tooltip title="Remove range set">
+                    <IconButton
+                      size="small"
+                      onClick={() => updateRangeSets(rangeSets.filter((_, i) => i !== setIdx))}
+                    >
+                      <Icon icon="mdi:delete-outline" />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                <Tooltip title="Add range">
+                  <IconButton
+                    size="small"
+                    color="primary"
+                    onClick={() => updateRanges([...ranges, { subnet: '' }])}
+                  >
+                    <Icon icon="mdi:plus-circle" />
+                  </IconButton>
+                </Tooltip>
+              </Box>
+            </Box>
 
-        {ranges.map((range: Record<string, unknown>, idx: number) => (
-          <Paper key={idx} variant="outlined" sx={{ p: 2, mb: 2, position: 'relative' }}>
-            {ranges.length > 1 && (
-              <IconButton
-                size="small"
-                onClick={() => updateRanges(ranges.filter((_: unknown, i: number) => i !== idx))}
-                sx={{ position: 'absolute', top: 4, right: 4 }}
-              >
-                <Icon icon="mdi:close" width={18} />
-              </IconButton>
-            )}
-            <Grid container spacing={2}>
-              <Grid item xs={12} md={3}>
-                <TextField
-                  fullWidth
-                  required
-                  label="Subnet"
-                  value={range.subnet || ''}
-                  onChange={e => {
-                    const updated = [...ranges];
-                    updated[idx] = { ...updated[idx], subnet: e.target.value };
-                    updateRanges(updated);
-                  }}
-                  placeholder="10.10.0.0/24"
-                  size="small"
-                  sx={{
-                    '& .MuiOutlinedInput-root fieldset': {
-                      borderColor: !range.subnet ? 'warning.main' : undefined,
-                    },
-                  }}
-                />
-              </Grid>
-              <Grid item xs={12} md={3}>
-                <TextField
-                  fullWidth
-                  label="Range Start"
-                  value={range.rangeStart || ''}
-                  onChange={e => {
-                    const updated = [...ranges];
-                    updated[idx] = { ...updated[idx], rangeStart: e.target.value || undefined };
-                    updateRanges(updated);
-                  }}
-                  placeholder="10.10.0.10"
-                  size="small"
-                />
-              </Grid>
-              <Grid item xs={12} md={3}>
-                <TextField
-                  fullWidth
-                  label="Range End"
-                  value={range.rangeEnd || ''}
-                  onChange={e => {
-                    const updated = [...ranges];
-                    updated[idx] = { ...updated[idx], rangeEnd: e.target.value || undefined };
-                    updateRanges(updated);
-                  }}
-                  placeholder="10.10.0.200"
-                  size="small"
-                />
-              </Grid>
-              <Grid item xs={12} md={3}>
-                <TextField
-                  fullWidth
-                  label="Gateway"
-                  value={range.gateway || ''}
-                  onChange={e => {
-                    const updated = [...ranges];
-                    updated[idx] = { ...updated[idx], gateway: e.target.value || undefined };
-                    updateRanges(updated);
-                  }}
-                  placeholder="10.10.0.1"
-                  size="small"
-                />
-              </Grid>
-            </Grid>
-          </Paper>
-        ))}
+            {ranges.map((range: Record<string, unknown>, idx: number) => (
+              <Paper key={idx} variant="outlined" sx={{ p: 2, mb: 2, position: 'relative' }}>
+                {ranges.length > 1 && (
+                  <IconButton
+                    size="small"
+                    onClick={() =>
+                      updateRanges(ranges.filter((_: unknown, i: number) => i !== idx))
+                    }
+                    sx={{ position: 'absolute', top: 4, right: 4 }}
+                  >
+                    <Icon icon="mdi:close" width={18} />
+                  </IconButton>
+                )}
+                <Grid container spacing={2}>
+                  <Grid item xs={12} md={3}>
+                    <TextField
+                      fullWidth
+                      required
+                      label="Subnet"
+                      value={range.subnet || ''}
+                      onChange={e => {
+                        const updated = [...ranges];
+                        updated[idx] = { ...updated[idx], subnet: e.target.value };
+                        updateRanges(updated);
+                      }}
+                      placeholder="10.10.0.0/24"
+                      size="small"
+                      sx={{
+                        '& .MuiOutlinedInput-root fieldset': {
+                          borderColor: !range.subnet ? 'warning.main' : undefined,
+                        },
+                      }}
+                    />
+                  </Grid>
+                  <Grid item xs={12} md={3}>
+                    <TextField
+                      fullWidth
+                      label="Range Start"
+                      value={range.rangeStart || ''}
+                      onChange={e => {
+                        const updated = [...ranges];
+                        updated[idx] = { ...updated[idx], rangeStart: e.target.value || undefined };
+                        updateRanges(updated);
+                      }}
+                      placeholder="10.10.0.10"
+                      size="small"
+                    />
+                  </Grid>
+                  <Grid item xs={12} md={3}>
+                    <TextField
+                      fullWidth
+                      label="Range End"
+                      value={range.rangeEnd || ''}
+                      onChange={e => {
+                        const updated = [...ranges];
+                        updated[idx] = { ...updated[idx], rangeEnd: e.target.value || undefined };
+                        updateRanges(updated);
+                      }}
+                      placeholder="10.10.0.200"
+                      size="small"
+                    />
+                  </Grid>
+                  <Grid item xs={12} md={3}>
+                    <TextField
+                      fullWidth
+                      label="Gateway"
+                      value={range.gateway || ''}
+                      onChange={e => {
+                        const updated = [...ranges];
+                        updated[idx] = { ...updated[idx], gateway: e.target.value || undefined };
+                        updateRanges(updated);
+                      }}
+                      placeholder="10.10.0.1"
+                      size="small"
+                    />
+                  </Grid>
+                </Grid>
+              </Paper>
+            ))}
+          </Box>
+        );
+      })}
+      <Box>
+        <Button
+          size="small"
+          startIcon={<Icon icon="mdi:plus" />}
+          onClick={() => updateRangeSets([...rangeSets, [{ subnet: '' }]])}
+        >
+          Add range set (dual-stack)
+        </Button>
       </Box>
 
       {/* Routes */}

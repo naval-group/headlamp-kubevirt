@@ -49,8 +49,11 @@ interface CreateResourceDialogProps {
     editMode?: boolean;
     showErrors?: boolean;
   }) => React.ReactElement;
-  /** Returns true if the resource is valid and can be created */
-  validate?: (resource: KubeResourceBuilder) => boolean;
+  /**
+   * Returns true if the resource is valid and can be saved. Returning false or a string blocks
+   * the save; a string is shown to the user as the reason.
+   */
+  validate?: (resource: KubeResourceBuilder) => boolean | string;
 }
 
 /** Snackbar text for a failed save, including the API server's reason. */
@@ -88,7 +91,10 @@ export default function CreateResourceDialog({
   const [showDiffOnly, setShowDiffOnly] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const isValid = validate ? validate(resource) : true;
+  const validation = validate ? validate(resource) : true;
+  const isValid = validation === true;
+  const validationMessage =
+    typeof validation === 'string' ? validation : 'Some required fields are missing';
 
   // Always edit the latest version of the resource: the dialog stays mounted between uses, so
   // take a fresh copy of initialResource each time it opens (not just on first mount). A stale
@@ -192,6 +198,22 @@ export default function CreateResourceDialog({
       console.error(`Failed to ${editMode ? 'update' : 'create'} resource:`, error);
       enqueueSnackbar(saveErrorMessage(error, editMode), { variant: 'error' });
     }
+  };
+
+  // Save only when the resource passes `validate`; otherwise show the errors in the form.
+  const validateAndSave = () => {
+    if (validate && !isValid) {
+      setShowErrors(true);
+      // Scroll to the first missing mandatory field
+      setTimeout(() => {
+        const firstMissing = document.querySelector('[data-mandatory-empty="true"]');
+        if (firstMissing) {
+          firstMissing.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 50);
+      return;
+    }
+    handleSave();
   };
 
   const resetAndClose = () => {
@@ -498,7 +520,7 @@ export default function CreateResourceDialog({
             {showErrors && !isValid && (
               <Chip
                 icon={<Icon icon="mdi:alert-circle-outline" />}
-                label="Some required fields are missing"
+                label={validationMessage}
                 color="warning"
                 size="small"
                 variant="outlined"
@@ -513,20 +535,7 @@ export default function CreateResourceDialog({
             </Button>
             <Button
               variant="contained"
-              onClick={() => {
-                if (validate && !isValid) {
-                  setShowErrors(true);
-                  // Scroll to the first missing mandatory field
-                  setTimeout(() => {
-                    const firstMissing = document.querySelector('[data-mandatory-empty="true"]');
-                    if (firstMissing) {
-                      firstMissing.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                  }, 50);
-                  return;
-                }
-                handleSave();
-              }}
+              onClick={validateAndSave}
               startIcon={<Icon icon="mdi:check" />}
               disabled={!!yamlError}
             >
@@ -664,7 +673,7 @@ export default function CreateResourceDialog({
                 variant="contained"
                 onClick={() => {
                   setReviewOpen(false);
-                  handleSave();
+                  validateAndSave();
                 }}
                 startIcon={<Icon icon="mdi:check" />}
                 disabled={!!yamlError}
