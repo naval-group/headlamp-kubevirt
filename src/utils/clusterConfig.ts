@@ -156,8 +156,15 @@ export function useClusterConfig(): ClusterConfigState & { reload: () => void } 
     setState(initialClusterConfigState(key));
     readClusterConfig().then(result => {
       if (cancelled) return;
-      if (!result.error) configCache.set(key, result);
-      setState({ ...result, loaded: true });
+      if (!result.error) {
+        configCache.set(key, result);
+        setState({ ...result, loaded: true });
+        return;
+      }
+      // Read failed (e.g. 502): keep the last good config of this cluster, if any, rather than
+      // falling back to an empty one (which would turn metrics back on, isolation off, ...)
+      const last = configCache.get(key);
+      setState(last ? { ...last, error: result.error, loaded: true } : { ...result, loaded: true });
     });
     return () => {
       cancelled = true;
