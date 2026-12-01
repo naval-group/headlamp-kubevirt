@@ -11,33 +11,16 @@
  * (see `withGuestMemory` for what happens to their requests and limits).
  */
 
+import { parseQuantity } from './quantity';
+
 export type MemoryUnit = 'Mi' | 'Gi';
+
+const MI = 2 ** 20;
+const GI = 2 ** 30;
 
 interface DomainMemorySpec {
   memory?: { guest?: string; hugepages?: { pageSize?: string } };
   resources?: { requests?: { memory?: string }; limits?: { memory?: string } };
-}
-
-const BINARY: Record<string, number> = {
-  Ki: 2 ** 10,
-  Mi: 2 ** 20,
-  Gi: 2 ** 30,
-  Ti: 2 ** 40,
-  Pi: 2 ** 50,
-};
-const DECIMAL: Record<string, number> = { k: 1e3, K: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15 };
-
-/** Bytes for a Kubernetes quantity (e.g. "4Gi", "4096Mi", "4G", "4294967296"); null if invalid. */
-export function quantityToBytes(quantity: string | undefined | null): number | null {
-  if (!quantity) return null;
-  const m = String(quantity)
-    .trim()
-    .match(/^(\d+(?:\.\d+)?)([KMGTP]i|[kKMGTP])?$/);
-  if (!m) return null;
-  const num = parseFloat(m[1]);
-  const suffix = m[2];
-  if (!suffix) return num;
-  return num * (BINARY[suffix] ?? DECIMAL[suffix]);
 }
 
 /** The memory the guest sees: memory.guest, else requests.memory, else limits.memory. */
@@ -57,10 +40,10 @@ export function getGuestMemory(domain: DomainMemorySpec | undefined): string | u
 export function toFormMemory(
   quantity: string | undefined | null
 ): { value: string; unit: MemoryUnit } | null {
-  const bytes = quantityToBytes(quantity);
+  const bytes = parseQuantity(quantity);
   if (bytes === null || bytes <= 0) return null;
-  if (bytes % BINARY.Gi === 0) return { value: String(bytes / BINARY.Gi), unit: 'Gi' };
-  if (bytes % BINARY.Mi === 0) return { value: String(bytes / BINARY.Mi), unit: 'Mi' };
+  if (bytes % GI === 0) return { value: String(bytes / GI), unit: 'Gi' };
+  if (bytes % MI === 0) return { value: String(bytes / MI), unit: 'Mi' };
   return null;
 }
 
@@ -73,8 +56,8 @@ export function hugepagesMemoryError(
   pageSize: string | undefined
 ): string | null {
   if (!guest || !pageSize) return null;
-  const mem = quantityToBytes(guest);
-  const page = quantityToBytes(pageSize);
+  const mem = parseQuantity(guest);
+  const page = parseQuantity(pageSize);
   if (mem === null || page === null || page === 0) return null;
   if (mem < page) return `Memory must be at least the hugepage size (${pageSize})`;
   if (mem % page !== 0) return `Memory must be a multiple of the hugepage size (${pageSize})`;
@@ -88,9 +71,9 @@ export function hugepagesMemoryError(
  */
 export function memoryLimitError(domain: DomainMemorySpec | undefined): string | null {
   const guest = domain?.memory?.guest;
-  const guestBytes = quantityToBytes(guest);
+  const guestBytes = parseQuantity(guest);
   const limit = domain?.resources?.limits?.memory;
-  const limitBytes = quantityToBytes(limit);
+  const limitBytes = parseQuantity(limit);
   if (guestBytes === null || limitBytes === null || guestBytes <= limitBytes) return null;
   return (
     `Guest memory ${guest} is above the memory limit ${limit} (resources.limits.memory): ` +
@@ -103,8 +86,8 @@ export function memoryLimitError(domain: DomainMemorySpec | undefined): string |
 export function memoryRequestError(domain: DomainMemorySpec | undefined): string | null {
   const request = domain?.resources?.requests?.memory;
   const limit = domain?.resources?.limits?.memory;
-  const requestBytes = quantityToBytes(request);
-  const limitBytes = quantityToBytes(limit);
+  const requestBytes = parseQuantity(request);
+  const limitBytes = parseQuantity(limit);
   if (requestBytes === null || limitBytes === null || requestBytes <= limitBytes) return null;
   return (
     `The memory request ${request} (resources.requests.memory) is above the memory limit ` +
@@ -122,8 +105,8 @@ export function vmMemoryError(domain: DomainMemorySpec | undefined): string | nu
 }
 
 function sameQuantity(a: string | undefined, b: string | undefined): boolean {
-  const x = quantityToBytes(a);
-  return x !== null && x === quantityToBytes(b);
+  const x = parseQuantity(a);
+  return x !== null && x === parseQuantity(b);
 }
 
 /**
@@ -178,4 +161,15 @@ export function withGuestMemory<T extends DomainMemorySpec>(
   next.resources = resources;
   if (Object.keys(resources).length === 0) delete next.resources;
   return next;
+}
+
+/**
+ * Total guest memory of VMs in bytes, for the Overview "Total allocated resources" card. Uses the
+ * same rule as the forms (memory.guest, else requests or limits), so older VMs sized only by
+ * requests.memory are counted, and decimal units are read as such (4G is 4e9 bytes, not 4 GiB).
+ */
+export function totalGuestMemory(domains: Array<DomainMemorySpec | undefined>): number {
+  let total = 0;
+  for (const domain of domains) total += parseQuantity(getGuestMemory(domain)) ?? 0;
+  return total;
 }
