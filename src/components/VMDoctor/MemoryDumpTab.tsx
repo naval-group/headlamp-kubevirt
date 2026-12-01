@@ -427,6 +427,12 @@ export default function MemoryDumpTab({
       .catch(() => setStorageClasses([]));
   }, []);
 
+  // Latest dump status for fetchDumpPVCs. A ref (not a dependency) so that a new
+  // status object does not recreate fetchDumpPVCs and re-run the load effect,
+  // which used to re-fetch VM + PVCs in a tight loop.
+  const dumpStatusRef = useRef<MemoryDumpRequest | null>(null);
+  dumpStatusRef.current = dumpStatus;
+
   // Fetch dump PVCs in namespace matching vmName-memdump-*
   const fetchDumpPVCs = useCallback(
     async (currentDumpStatus?: MemoryDumpRequest | null) => {
@@ -440,7 +446,7 @@ export default function MemoryDumpTab({
           .filter(pvc => pvc.metadata.name.startsWith(prefix))
           .map(pvc => {
             const name = pvc.metadata.name;
-            const req = currentDumpStatus || dumpStatus;
+            const req = currentDumpStatus !== undefined ? currentDumpStatus : dumpStatusRef.current;
             const isActive = req?.claimName === name;
             return {
               name,
@@ -462,7 +468,7 @@ export default function MemoryDumpTab({
         return [];
       }
     },
-    [vmName, namespace, dumpStatus]
+    [vmName, namespace]
   );
 
   // Poll VM status for memoryDumpRequest
@@ -483,6 +489,8 @@ export default function MemoryDumpTab({
     (async () => {
       const req = await fetchDumpStatus();
       const pvcs = await fetchDumpPVCs(req);
+      // A dump already running (e.g. dialog reopened): follow it with the 3 s poll
+      if (req?.phase === 'InProgress') setPolling(true);
       // Auto-select on first load only
       if (!initialSelectionDone.current) {
         initialSelectionDone.current = true;
