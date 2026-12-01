@@ -36,7 +36,11 @@ vi.mock('@kinvolk/headlamp-plugin/lib/ApiProxy', () => ({ request: vi.fn(), stre
 vi.mock('@kinvolk/headlamp-plugin/lib/CommonComponents', () => ({ Dialog: () => null }));
 vi.mock('../../hooks/useVMActions', () => ({ default: () => ({ actions: [] }) }));
 vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
-vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (s: string) => s }) }));
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (s: string) => s }),
+  // Headlamp's i18n setup (loaded by some plugin lib components) registers this plugin
+  initReactI18next: { type: '3rdParty', init: () => {} },
+}));
 
 class ResizeObserverStub {
   observe() {}
