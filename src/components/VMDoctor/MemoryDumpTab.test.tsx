@@ -1,8 +1,8 @@
 import '@testing-library/jest-dom/vitest';
-import { render, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SnackbarProvider } from 'notistack';
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Handler = (url: string, opts?: any) => any;
@@ -16,7 +16,7 @@ vi.mock('../../utils/featureGates', () => ({ isFeatureGateEnabled: () => hotplug
 vi.mock('./PodExecTerminal', () => ({ default: () => null }));
 vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
 
-import MemoryDumpTab from './MemoryDumpTab';
+import MemoryDumpTab, { waitForDeletion } from './MemoryDumpTab';
 
 const NS = 'tenant-a';
 const VM = 'vm-a';
@@ -73,5 +73,89 @@ describe('MemoryDumpTab', () => {
     expect(() => rerender(tab())).not.toThrow();
     hotplug = false;
     expect(() => rerender(tab())).not.toThrow();
+  });
+
+  it('removes the PVC it created when the memorydump request fails, and reports it', async () => {
+    handler = (url, opts) => {
+      if (url.endsWith(`/virtualmachines/${VM}`)) return { status: {} };
+      if (url.endsWith('/persistentvolumeclaims')) {
+        return opts?.method === 'POST' ? {} : { items: [] };
+      }
+      if (url.endsWith('/memorydump')) throw new Error('403 forbidden');
+      if (url.includes('/persistentvolumeclaims/') && opts?.method === 'DELETE') return {};
+      return defaultHandler(url);
+    };
+    render(tab());
+    fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Dump$/ }));
+
+    await waitFor(() =>
+      expect(
+        calls(
+          (u, o) => u.includes(`/persistentvolumeclaims/${VM}-memdump-`) && o?.method === 'DELETE'
+        )
+      ).toBe(1)
+    );
+    expect(
+      await screen.findByText(/Failed to trigger memory dump.*was removed/)
+    ).toBeInTheDocument();
+  });
+
+  it('detaches the active dump before deleting its pod and PVC', async () => {
+    const deleted = new Set<string>();
+    handler = (url, opts) => {
+      if (opts?.method === 'DELETE') {
+        deleted.add(url);
+        return {};
+      }
+      if (opts?.method === 'PUT') return {};
+      if (deleted.has(url)) throw Object.assign(new Error('404 not found'), { status: 404 });
+      if (url.endsWith(`/pods/vol3-${PVC}`)) return { metadata: { name: `vol3-${PVC}` } };
+      return defaultHandler(url);
+    };
+    render(tab());
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete dump' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(screen.getByText(`Deleted ${PVC}`)).toBeInTheDocument(), {
+      timeout: 6000,
+    });
+    const order = request.mock.calls
+      .filter(([u, o]) => o?.method === 'DELETE' || u.endsWith('/removememorydump'))
+      .map(([u]) => u.split('/').slice(-2).join('/'));
+    expect(order).toEqual([
+      `${VM}/removememorydump`,
+      `pods/vol3-${PVC}`,
+      `persistentvolumeclaims/${PVC}`,
+    ]);
+  }, 10000);
+});
+
+describe('waitForDeletion', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('resolves once the resource returns 404', async () => {
+    vi.useFakeTimers();
+    handler = () => {
+      throw Object.assign(new Error('404 not found'), { status: 404 });
+    };
+    const p = waitForDeletion('/api/v1/namespaces/tenant-a/pods/pod-a', 10000, 1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(p).resolves.toBeUndefined();
+  });
+
+  it('rejects (not success) when the resource is still there at the timeout', async () => {
+    vi.useFakeTimers();
+    handler = () => ({ metadata: { name: 'pvc-a' } });
+    const p = waitForDeletion(
+      '/api/v1/namespaces/tenant-a/persistentvolumeclaims/pvc-a',
+      5000,
+      1000
+    );
+    const check = expect(p).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(5000);
+    await check;
   });
 });

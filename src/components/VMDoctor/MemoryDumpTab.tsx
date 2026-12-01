@@ -351,6 +351,46 @@ function ForensicCommandChip({
   return chip;
 }
 
+/** True when an ApiProxy error is a 404 (resource gone). */
+export function isNotFound(e: unknown): boolean {
+  if ((e as { status?: number } | null)?.status === 404) return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /\b404\b|not found/i.test(msg);
+}
+
+/**
+ * Wait until GET `url` returns 404. Rejects if the resource still exists
+ * after `timeoutMs`, so callers do not report a stuck deletion as success.
+ */
+export function waitForDeletion(url: string, timeoutMs = 120000, intervalMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      clearInterval(interval);
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve();
+    };
+    const interval = setInterval(async () => {
+      try {
+        await ApiProxy.request(url);
+        // Still exists — keep waiting
+      } catch (e) {
+        if (isNotFound(e)) finish();
+        // Other errors (e.g. transient network): keep waiting until the timeout
+      }
+    }, intervalMs);
+    const timeout = setTimeout(() => {
+      const name = url.split('/').pop();
+      finish(
+        new Error(`timed out waiting for ${name} to be deleted (it may still be terminating)`)
+      );
+    }, timeoutMs);
+  });
+}
+
 export default function MemoryDumpTab({
   vmName,
   namespace,
@@ -665,6 +705,9 @@ export default function MemoryDumpTab({
 
     setLoading(true);
 
+    // Only a PVC created here is removed again if the dump request fails;
+    // an existing PVC (409) is left alone.
+    let createdPVC = false;
     try {
       const pvc = {
         apiVersion: 'v1',
@@ -683,6 +726,7 @@ export default function MemoryDumpTab({
         body: JSON.stringify(pvc),
         headers: { 'Content-Type': 'application/json' },
       });
+      createdPVC = true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       if (!msg.includes('409') && !msg.includes('already exists')) {
@@ -723,14 +767,34 @@ export default function MemoryDumpTab({
       setShowNewDumpForm(false);
       setSelectedDump(pvcName);
     } catch (e: unknown) {
-      enqueueSnackbar(`Failed to trigger memory dump: ${safeError(e, 'triggerDump')}`, {
+      let cleanup = '';
+      if (createdPVC) {
+        try {
+          await ApiProxy.request(
+            `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcName}`,
+            {
+              method: 'DELETE',
+              isJSON: false,
+            }
+          );
+          cleanup = ` The PVC ${pvcName} was removed.`;
+        } catch (delErr: unknown) {
+          cleanup = isNotFound(delErr)
+            ? ''
+            : ` The PVC ${pvcName} could not be removed (${safeError(
+                delErr,
+                'deleteDumpPVC'
+              )}); delete it manually.`;
+        }
+      }
+      enqueueSnackbar(`Failed to trigger memory dump: ${safeError(e, 'triggerDump')}.${cleanup}`, {
         variant: 'error',
       });
       setLoading(false);
     }
   };
 
-  const removeDump = async () => {
+  const removeDump = async (): Promise<boolean> => {
     try {
       await ApiProxy.request(
         `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}/removememorydump`,
@@ -739,10 +803,12 @@ export default function MemoryDumpTab({
       enqueueSnackbar('Memory dump association removed', { variant: 'success' });
       setDumpStatus(null);
       await fetchDumpPVCs(null);
+      return true;
     } catch (e: unknown) {
       enqueueSnackbar(`Failed to remove dump association: ${safeError(e, 'removeDumpAssoc')}`, {
         variant: 'error',
       });
+      return false;
     }
   };
 
@@ -764,52 +830,32 @@ export default function MemoryDumpTab({
     }
   };
 
-  // Helper: wait for a resource to be fully gone (404)
-  const waitForDeletion = (url: string, timeoutMs = 120000): Promise<void> => {
-    return new Promise(resolve => {
-      const interval = setInterval(async () => {
-        try {
-          await ApiProxy.request(url);
-          // Still exists — keep waiting
-        } catch {
-          clearInterval(interval);
-          clearTimeout(timeout);
-          resolve();
-        }
-      }, 2000);
-      const timeout = setTimeout(() => {
-        clearInterval(interval);
-        resolve();
-      }, timeoutMs);
-    });
-  };
-
   const deletePVC = async (pvcToDelete: string) => {
     setDeletingPVC(pvcToDelete);
     enqueueSnackbar(`Deleting ${pvcToDelete}...`, { variant: 'info' });
     try {
-      // Also delete any analysis pod for this PVC — wait for it to be gone
-      const podName = `vol3-${pvcToDelete}`;
-      try {
-        await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`, {
-          method: 'DELETE',
-          isJSON: false,
-        });
-        await waitForDeletion(`/api/v1/namespaces/${namespace}/pods/${podName}`);
-      } catch {
-        /* pod may not exist */
+      // 1. Detach it from the VM first if it is the active dump; otherwise the
+      //    PVC stays in use (pvc-protection) and its deletion never completes.
+      if (dumpStatusRef.current?.claimName === pvcToDelete) {
+        if (!(await removeDump())) return;
       }
 
-      await ApiProxy.request(
-        `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`,
-        {
-          method: 'DELETE',
-          isJSON: false,
-        }
-      );
-      await waitForDeletion(
-        `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`
-      );
+      // 2. Delete the analysis pod for this PVC and wait for it to be gone
+      const podName = `vol3-${pvcToDelete}`;
+      const podUrl = `/api/v1/namespaces/${namespace}/pods/${podName}`;
+      let podExists = true;
+      try {
+        await ApiProxy.request(podUrl, { method: 'DELETE', isJSON: false });
+      } catch (e: unknown) {
+        if (!isNotFound(e)) throw e;
+        podExists = false;
+      }
+      if (podExists) await waitForDeletion(podUrl);
+
+      // 3. Delete the PVC and wait for it to be gone
+      const pvcUrl = `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`;
+      await ApiProxy.request(pvcUrl, { method: 'DELETE', isJSON: false });
+      await waitForDeletion(pvcUrl);
 
       enqueueSnackbar(`Deleted ${pvcToDelete}`, { variant: 'success' });
 
@@ -819,20 +865,12 @@ export default function MemoryDumpTab({
         setAnalysisPodStatus('none');
         setShowAnalysisTerminal(false);
       }
-
-      // If this was the active dump, remove association
-      if (dumpStatus?.claimName === pvcToDelete) {
-        try {
-          await removeDump();
-        } catch {
-          /* ignore */
-        }
-      }
-
-      await fetchDumpPVCs();
     } catch (e: unknown) {
-      enqueueSnackbar(`Failed to delete PVC: ${safeError(e, 'deletePVC')}`, { variant: 'error' });
+      enqueueSnackbar(`Failed to delete ${pvcToDelete}: ${safeError(e, 'deletePVC')}`, {
+        variant: 'error',
+      });
     } finally {
+      await fetchDumpPVCs();
       setDeletingPVC(null);
     }
   };
@@ -1376,7 +1414,7 @@ export default function MemoryDumpTab({
               size="small"
               variant="outlined"
               color="inherit"
-              onClick={removeDump}
+              onClick={() => removeDump()}
               startIcon={<Icon icon="mdi:close-circle-outline" width={14} />}
               sx={{ fontSize: '0.7rem', py: 0.25 }}
             >
