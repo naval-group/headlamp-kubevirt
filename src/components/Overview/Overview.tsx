@@ -37,6 +37,7 @@ const VM_STATUS_COLORS = {
 
 export default function VirtualizationOverview() {
   const [namespaces, setNamespaces] = useState<string[]>([]);
+  const [namespacesListed, setNamespacesListed] = useState(true);
   const [selectedNamespace, setSelectedNamespace] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<string>('30m');
   const metricsEndpoint = useMetricsEndpoint();
@@ -73,7 +74,8 @@ export default function VirtualizationOverview() {
           response?.items?.map((ns: { metadata: { name: string } }) => ns.metadata.name) || [];
         setNamespaces(['all', ...nsList]);
       })
-      .catch(() => {});
+      // Namespace users may not list namespaces: offer the namespaces of their VMs instead
+      .catch(() => setNamespacesListed(false));
   }, []);
 
   // Fetch metrics when endpoint is available
@@ -239,7 +241,8 @@ export default function VirtualizationOverview() {
     return () => clearInterval(interval);
   }, [selectedNamespace, timeRange, metricsEndpoint.available, metricsEndpoint.baseUrl]);
 
-  const { items: allVms } = VirtualMachine.useList();
+  // Lists the namespaces allowed in Headlamp's cluster settings when set, else all namespaces
+  const { items: allVms, errors: vmListErrors } = VirtualMachine.useList();
   const { items: migrations } = VirtualMachineInstanceMigration.useList();
 
   // Filter VMs by namespace
@@ -259,6 +262,15 @@ export default function VirtualizationOverview() {
       .join(',');
   }, [allVms]);
   const [pvcs, setPvcs] = useState<PvcSizes | null>(null);
+
+  // VM lists refused with 403: namespace users would otherwise see 0 VMs and no reason why
+  const forbiddenVmNamespaces = React.useMemo(() => {
+    const forbidden = (vmListErrors || []).filter(e => e?.status === 403);
+    return {
+      any: forbidden.length > 0,
+      namespaces: forbidden.map(e => e.namespace).filter((ns): ns is string => !!ns),
+    };
+  }, [vmListErrors]);
 
   React.useEffect(() => {
     if (!vmNamespaces) return;
@@ -403,8 +415,8 @@ export default function VirtualizationOverview() {
               displayEmpty
             >
               <MenuItem value="all">All Namespaces</MenuItem>
-              {namespaces
-                .filter(ns => ns !== 'all')
+              {(namespacesListed ? namespaces : vmNamespaces.split(','))
+                .filter(ns => ns && ns !== 'all')
                 .map(ns => (
                   <MenuItem key={ns} value={ns}>
                     {ns}
@@ -425,6 +437,20 @@ export default function VirtualizationOverview() {
           </FormControl>
         </Box>
       </Box>
+
+      {forbiddenVmNamespaces.any &&
+        (forbiddenVmNamespaces.namespaces.length > 0 ? (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            VirtualMachines in {forbiddenVmNamespaces.namespaces.join(', ')} could not be read
+            (permission denied) and are not counted.
+          </Alert>
+        ) : (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            You are not allowed to list VirtualMachines in all namespaces, so none are counted here.
+            To see the VMs of your namespaces, set them as allowed namespaces in Headlamp&apos;s
+            cluster settings.
+          </Alert>
+        ))}
 
       {/* Metrics endpoint configuration */}
       {stats.total > 0 && !metricsEndpoint.available && !metricsEndpoint.loading && (
