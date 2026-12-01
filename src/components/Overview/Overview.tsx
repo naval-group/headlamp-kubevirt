@@ -23,7 +23,13 @@ import { formatBytes, PvcSizes, pvcSizes, vmStorageTotal } from '../../utils/vmS
 import MetricsEndpointConfig from '../common/MetricsEndpointConfig';
 import VirtualMachineInstanceMigration from '../Migrations/VirtualMachineInstanceMigration';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
-import { vmStatusBucket } from './overviewCounts';
+import {
+  instancetypeCpus,
+  InstancetypeLike,
+  isNamespacedInstancetype,
+  totalVcpus,
+  vmStatusBucket,
+} from './overviewCounts';
 
 type PromResult = PrometheusQueryResult['data']['result'][number];
 
@@ -335,27 +341,69 @@ export default function VirtualizationOverview() {
     return migrations.filter(m => !m.isCompleted()).length;
   }, [migrations]);
 
+  // vCPUs of the instancetypes the VMs use: one list per kind in use, loaded once. A kind that
+  // cannot be listed leaves its VMs' CPU unknown (shown apart, not counted as 0).
+  const instancetypeKindsUsed = React.useMemo(() => {
+    const kinds = { cluster: false, namespaced: false };
+    (Array.isArray(allVms) ? allVms : []).forEach(vm => {
+      const instancetype = vm.jsonData?.spec?.instancetype;
+      if (!instancetype) return;
+      if (isNamespacedInstancetype(instancetype.kind)) kinds.namespaced = true;
+      else kinds.cluster = true;
+    });
+    return kinds;
+  }, [allVms]);
+  const [clusterInstancetypes, setClusterInstancetypes] = useState<InstancetypeLike[] | null>(null);
+  const [namespacedInstancetypes, setNamespacedInstancetypes] = useState<InstancetypeLike[] | null>(
+    null
+  );
+
+  React.useEffect(() => {
+    if (!instancetypeKindsUsed.cluster) return;
+    let cancelled = false;
+    ApiProxy.request('/apis/instancetype.kubevirt.io/v1beta1/virtualmachineclusterinstancetypes')
+      .then((resp: KubeListResponse<InstancetypeLike>) => {
+        if (!cancelled) setClusterInstancetypes(resp?.items || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instancetypeKindsUsed.cluster]);
+
+  React.useEffect(() => {
+    if (!instancetypeKindsUsed.namespaced) return;
+    let cancelled = false;
+    ApiProxy.request('/apis/instancetype.kubevirt.io/v1beta1/virtualmachineinstancetypes')
+      .then((resp: KubeListResponse<InstancetypeLike>) => {
+        if (!cancelled) setNamespacedInstancetypes(resp?.items || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instancetypeKindsUsed.namespaced]);
+
+  const vcpuTotals = React.useMemo(
+    () =>
+      totalVcpus(
+        vms.map(vm => vm.jsonData),
+        instancetypeCpus(clusterInstancetypes, namespacedInstancetypes)
+      ),
+    [vms, clusterInstancetypes, namespacedInstancetypes]
+  );
+
   // Calculate total allocated resources from VM specs
   const totalResources = React.useMemo(() => {
     if (!vms || !Array.isArray(vms)) {
-      return { cpu: 0, memory: 0 };
+      return { memory: 0 };
     }
 
-    let totalCpu = 0;
     let totalMemory = 0;
 
     vms.forEach(vm => {
       try {
         const spec = vm.jsonData?.spec?.template?.spec;
-
-        // CPU cores (cores * sockets * threads)
-        const cpu = spec?.domain?.cpu;
-        if (cpu) {
-          const cores = cpu.cores || 1;
-          const sockets = cpu.sockets || 1;
-          const threads = cpu.threads || 1;
-          totalCpu += cores * sockets * threads;
-        }
 
         // Memory from domain.memory.guest
         const memStr = spec?.domain?.memory?.guest;
@@ -379,7 +427,6 @@ export default function VirtualizationOverview() {
     });
 
     return {
-      cpu: totalCpu,
       memory: totalMemory,
     };
   }, [vms]);
@@ -1308,11 +1355,17 @@ export default function VirtualizationOverview() {
                   }}
                 >
                   <Typography variant="h4" sx={{ fontWeight: 'bold', color: '#3e8635' }}>
-                    {totalResources.cpu}
+                    {vcpuTotals.vcpus}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    cores allocated across {stats.total} VMs
+                    cores allocated across {stats.total - vcpuTotals.unknown} VMs
                   </Typography>
+                  {vcpuTotals.unknown > 0 && (
+                    <Typography variant="caption" color="text.secondary">
+                      {vcpuTotals.unknown} VM{vcpuTotals.unknown === 1 ? '' : 's'} with unknown CPU
+                      (instance type not readable)
+                    </Typography>
+                  )}
                 </Box>
               </Box>
 
