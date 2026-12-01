@@ -6,6 +6,8 @@
  * are stored with their namespace prefix and NADs from the VM's own namespace without it.
  */
 
+import { parseNamespaceList } from './clusterConfig';
+
 export interface NadRef {
   namespace: string;
   name: string;
@@ -35,20 +37,45 @@ export function toNadRef(nadNamespace: string, nadName: string, vmNamespace: str
 }
 
 /**
- * Which namespaces to list NADs from.
- * - shared namespaces configured: the VM's namespace plus those namespaces
- * - none configured: all namespaces (undefined), unless listing all is forbidden,
- *   then only the VM's namespace
+ * Mirror of the Multus `namespaceIsolation` setting ("true" / "false"), in the cluster-wide
+ * headlamp-kubevirt-config ConfigMap. Display only: Multus enforces it, the plugin uses it to
+ * list the NADs a VM can actually use.
+ */
+export const MULTUS_NAMESPACE_ISOLATION_KEY = 'multus.namespaceIsolation';
+/** Mirror of the Multus `globalNamespaces` setting: comma-separated namespaces. */
+export const MULTUS_GLOBAL_NAMESPACES_KEY = 'multus.globalNamespaces';
+
+export interface MultusConfig {
+  /** VMs may only use NADs from their own namespace and the global namespaces */
+  namespaceIsolation: boolean;
+  /** Namespaces whose NADs VMs in any namespace may use */
+  globalNamespaces: string[];
+}
+
+/** Multus settings from the cluster-wide plugin config data. */
+export function parseMultusConfig(data: Record<string, string> | undefined): MultusConfig {
+  return {
+    namespaceIsolation:
+      (data?.[MULTUS_NAMESPACE_ISOLATION_KEY] || '').trim().toLowerCase() === 'true',
+    globalNamespaces: parseNamespaceList(data?.[MULTUS_GLOBAL_NAMESPACES_KEY]),
+  };
+}
+
+/**
+ * Which namespaces to list NADs from (undefined = all namespaces, one cluster-wide list).
+ * - namespace isolation on: the VM's namespace plus each global namespace, one request per
+ *   namespace, so it works for users who may not list NADs cluster-wide, and Headlamp's
+ *   allowed namespaces do not hide the global namespaces
+ * - isolation off: all namespaces; if the user may not list NADs cluster-wide, the VM's
+ *   namespace plus the global namespaces (if any are set)
  */
 export function nadListNamespaces(
   vmNamespace: string,
-  sharedNamespaces: string[],
+  multus: MultusConfig,
   allNamespacesForbidden: boolean
 ): string[] | undefined {
-  if (sharedNamespaces.length > 0) {
-    return [vmNamespace, ...sharedNamespaces.filter(ns => ns !== vmNamespace)];
-  }
-  return allNamespacesForbidden ? [vmNamespace] : undefined;
+  if (!multus.namespaceIsolation && !allNamespacesForbidden) return undefined;
+  return [vmNamespace, ...multus.globalNamespaces.filter(ns => ns !== vmNamespace)];
 }
 
 /**

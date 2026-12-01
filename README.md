@@ -418,7 +418,11 @@ update the ConfigMap can also edit it from **Settings → General Configuration*
 
 | Key | Description |
 |-----|-------------|
-| `sharedNadNamespaces` | Comma-separated namespaces whose NetworkAttachmentDefinitions VMs in any namespace may use. When set, the VM network dropdown lists the VM's namespace plus these namespaces; when unset, it lists NADs from all namespaces (or only the VM's namespace if the user cannot list them cluster-wide). With Multus namespace isolation, match `globalNamespaces`. NADs from another namespace are stored as `namespace/name`. |
+| `multus.namespaceIsolation` | `"true"` when Multus runs with `namespaceIsolation: true`. The VM network dropdown then lists NADs from the VM's namespace plus the `multus.globalNamespaces`, one request per namespace (so it works for users who cannot list NADs cluster-wide, and Headlamp's allowed namespaces do not hide the global namespaces). Default `"false"`: NADs from all namespaces are listed (or, if the user cannot list them cluster-wide, the VM's namespace plus the global namespaces). |
+| `multus.globalNamespaces` | Comma-separated namespaces whose NADs VMs in any namespace may use: the Multus `globalNamespaces` setting. |
+
+Both mirror the Multus configuration and only change what the form lists; Multus enforces them.
+NADs from another namespace are stored on the VM as `namespace/name`.
 
 ```yaml
 apiVersion: v1
@@ -427,7 +431,8 @@ metadata:
   name: headlamp-kubevirt-config
   namespace: kubevirt
 data:
-  sharedNadNamespaces: "networks,default"
+  multus.namespaceIsolation: "true"
+  multus.globalNamespaces: "default,networks"
 ```
 
 Users only need `get` on this one ConfigMap:

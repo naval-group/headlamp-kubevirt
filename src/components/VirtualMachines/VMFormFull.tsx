@@ -41,14 +41,10 @@ import React, { useState } from 'react';
 import useFeatureGate from '../../hooks/useFeatureGate';
 import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
-import {
-  parseNamespaceList,
-  SHARED_NAD_NAMESPACES_KEY,
-  useClusterConfig,
-} from '../../utils/clusterConfig';
+import { useClusterConfig } from '../../utils/clusterConfig';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
-import { buildNadOptions, nadListNamespaces } from '../../utils/nadSelection';
+import { buildNadOptions, nadListNamespaces, parseMultusConfig } from '../../utils/nadSelection';
 import { TOOLTIPS } from '../../utils/tooltips';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
@@ -782,21 +778,22 @@ export default function VMFormFull({
   // Local state for complex UI interactions
   const [useAdvancedTopologyState, setUseAdvancedTopologyState] = useState(useAdvancedTopology);
 
-  // NADs: the VM's namespace plus the cluster-wide "shared NAD namespaces" (ConfigMap
-  // headlamp-kubevirt-config). Without that setting, all namespaces are listed; if the user
-  // may not list NADs cluster-wide, fall back to the VM's namespace.
+  // NADs a VM can use, following the Multus settings mirrored in the cluster-wide ConfigMap
+  // headlamp-kubevirt-config: with namespace isolation, the VM's namespace plus the global
+  // namespaces; without it, all namespaces (or, if the user may not list NADs cluster-wide,
+  // the VM's namespace plus the global namespaces).
   const clusterConfig = useClusterConfig();
-  const sharedNadNamespaces = React.useMemo(
-    () => parseNamespaceList(clusterConfig.data[SHARED_NAD_NAMESPACES_KEY]),
+  const multusConfig = React.useMemo(
+    () => parseMultusConfig(clusterConfig.data),
     [clusterConfig.data]
   );
   const [nadListAllForbidden, setNadListAllForbidden] = useState(false);
   const nadNamespaces = React.useMemo(
     () =>
       clusterConfig.loaded
-        ? nadListNamespaces(namespace, sharedNadNamespaces, nadListAllForbidden)
+        ? nadListNamespaces(namespace, multusConfig, nadListAllForbidden)
         : [namespace],
-    [clusterConfig.loaded, namespace, sharedNadNamespaces, nadListAllForbidden]
+    [clusterConfig.loaded, namespace, multusConfig, nadListAllForbidden]
   );
   const { items: networkAttachmentDefs, errors: nadListErrors } =
     NetworkAttachmentDefinition.useList(nadNamespaces ? { namespace: nadNamespaces } : {});

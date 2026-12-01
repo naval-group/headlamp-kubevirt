@@ -16,9 +16,6 @@ import { useCallback, useEffect, useState } from 'react';
 export const CLUSTER_CONFIG_NAME = 'headlamp-kubevirt-config';
 export const DEFAULT_KUBEVIRT_NAMESPACE = 'kubevirt';
 
-/** Comma-separated namespaces whose NADs may be used by VMs in any namespace. */
-export const SHARED_NAD_NAMESPACES_KEY = 'sharedNadNamespaces';
-
 export type ClusterConfigData = Record<string, string>;
 
 export interface ClusterConfigState {

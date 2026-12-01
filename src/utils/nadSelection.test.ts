@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { parseNamespaceList } from './clusterConfig';
-import { buildNadOptions, nadListNamespaces, parseNadRef, toNadRef } from './nadSelection';
+import {
+  buildNadOptions,
+  nadListNamespaces,
+  parseMultusConfig,
+  parseNadRef,
+  toNadRef,
+} from './nadSelection';
 
 describe('parseNadRef', () => {
   it('treats a plain name as the VM namespace', () => {
@@ -23,23 +29,43 @@ describe('toNadRef', () => {
   });
 });
 
+describe('parseMultusConfig', () => {
+  it('reads namespace isolation and the global namespaces', () => {
+    expect(
+      parseMultusConfig({
+        'multus.namespaceIsolation': 'True ',
+        'multus.globalNamespaces': 'networks, default,,Bad_Name',
+      })
+    ).toEqual({ namespaceIsolation: true, globalNamespaces: ['networks', 'default'] });
+  });
+  it('defaults to isolation off and no global namespaces', () => {
+    expect(parseMultusConfig({})).toEqual({ namespaceIsolation: false, globalNamespaces: [] });
+    expect(parseMultusConfig(undefined).namespaceIsolation).toBe(false);
+    expect(parseMultusConfig({ 'multus.namespaceIsolation': 'yes' }).namespaceIsolation).toBe(
+      false
+    );
+  });
+});
+
 describe('nadListNamespaces', () => {
-  it('lists all namespaces when no shared namespaces are configured', () => {
-    expect(nadListNamespaces('tenant-a', [], false)).toBeUndefined();
+  const off = { namespaceIsolation: false, globalNamespaces: ['networks', 'default'] };
+  const on = { namespaceIsolation: true, globalNamespaces: ['networks', 'default'] };
+
+  it('lists all namespaces when isolation is off', () => {
+    expect(nadListNamespaces('tenant-a', off, false)).toBeUndefined();
   });
-  it('falls back to the VM namespace when listing all is forbidden', () => {
-    expect(nadListNamespaces('tenant-a', [], true)).toEqual(['tenant-a']);
+  it('falls back to the VM namespace plus global namespaces when listing all is forbidden', () => {
+    expect(nadListNamespaces('tenant-a', off, true)).toEqual(['tenant-a', 'networks', 'default']);
+    expect(
+      nadListNamespaces('tenant-a', { namespaceIsolation: false, globalNamespaces: [] }, true)
+    ).toEqual(['tenant-a']);
   });
-  it('lists the VM namespace plus shared namespaces, without duplicates', () => {
-    expect(nadListNamespaces('networks', ['networks', 'default'], false)).toEqual([
-      'networks',
-      'default',
-    ]);
-    expect(nadListNamespaces('tenant-a', ['networks', 'default'], true)).toEqual([
-      'tenant-a',
-      'networks',
-      'default',
-    ]);
+  it('with isolation on, lists the VM namespace plus global namespaces, without duplicates', () => {
+    expect(nadListNamespaces('networks', on, false)).toEqual(['networks', 'default']);
+    expect(nadListNamespaces('tenant-a', on, false)).toEqual(['tenant-a', 'networks', 'default']);
+    expect(
+      nadListNamespaces('tenant-a', { namespaceIsolation: true, globalNamespaces: [] }, false)
+    ).toEqual(['tenant-a']);
   });
 });
 
