@@ -3,7 +3,15 @@ import { StreamArgs, StreamResultsCb } from '@kinvolk/headlamp-plugin/lib/ApiPro
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/K8s/cluster';
 import { KubeCondition, VMVolume } from '../../types';
 import { findCondition } from '../../utils/statusColors';
+import { buildVolumeReplacementPatch } from '../../utils/volumeMigration';
 import VirtualMachineInstance from '../VirtualMachineInstance/VirtualMachineInstance';
+
+interface VolumeTargetConfig {
+  volumeName: string;
+  storageClass: string;
+  accessMode: string;
+  volumeMode: string;
+}
 
 class VirtualMachine extends KubeObject {
   get spec() {
@@ -154,14 +162,13 @@ class VirtualMachine extends KubeObject {
    * pre-create destination DV, return the new DVT and volume reference.
    */
   private async prepareVolumeMigration(
+    volumes: VMVolume[],
     volumeName: string,
     targetStorageClass: string,
     targetAccessMode: string,
     targetVolumeMode: string,
     { skipBlankDv = false }: { skipBlankDv?: boolean } = {}
   ) {
-    const volumes: VMVolume[] = this.spec?.template?.spec?.volumes || [];
-
     const volume = volumes.find((v: VMVolume) => v.name === volumeName);
     if (!volume) throw new Error(`Volume "${volumeName}" not found`);
 
@@ -271,98 +278,52 @@ class VirtualMachine extends KubeObject {
   /**
    * Migrate multiple volumes in a single patch. Each volume has its own target config.
    */
-  async migrateVolumes(
-    configs: Array<{
-      volumeName: string;
-      storageClass: string;
-      accessMode: string;
-      volumeMode: string;
-    }>
-  ) {
-    const volumes: VMVolume[] = this.spec?.template?.spec?.volumes || [];
-    const dataVolumeTemplates = this.spec?.dataVolumeTemplates || [];
-
-    // Prepare all volumes in parallel
-    const preparations = await Promise.all(
-      configs.map(c =>
-        this.prepareVolumeMigration(c.volumeName, c.storageClass, c.accessMode, c.volumeMode)
-      )
-    );
-
-    // Build new DVTs: remove old ones, add new ones
-    const oldPvcNames = new Set(preparations.map(p => p.pvcName));
-    const filteredDvts = dataVolumeTemplates.filter(
-      (dvt: { metadata?: { name?: string } }) => !oldPvcNames.has(dvt.metadata?.name)
-    );
-    const newDvts = preparations.map(p => p.dvt);
-
-    // Build new volumes array with swapped references
-    const migrationMap = new Map(preparations.map(p => [p.volumeName, p.migrationDvtName]));
-    const newVolumes = volumes.map((v: VMVolume) => {
-      const newName = migrationMap.get(v.name);
-      if (!newName) return v;
-      return { name: v.name, dataVolume: { name: newName } };
-    });
-
-    const patch = {
-      spec: {
-        updateVolumesStrategy: 'Migration',
-        dataVolumeTemplates: [...filteredDvts, ...newDvts],
-        template: { spec: { volumes: newVolumes } },
-      },
-    };
-
-    const result = await this.patch(patch);
-    if (result) {
-      this.jsonData = result;
-    }
-    return result;
+  async migrateVolumes(configs: VolumeTargetConfig[]) {
+    return this.replaceVolumeBackings(configs, { migrate: true });
   }
 
   /**
    * Clone volumes for stopped VMs — uses CDI source:pvc cloning instead of live migration.
    * Reuses prepareVolumeMigration for PVC lookup and naming, then patches without updateVolumesStrategy.
    */
-  async cloneVolumes(
-    configs: Array<{
-      volumeName: string;
-      storageClass: string;
-      accessMode: string;
-      volumeMode: string;
-    }>
-  ) {
-    const volumes: VMVolume[] = this.spec?.template?.spec?.volumes || [];
-    const dataVolumeTemplates = this.spec?.dataVolumeTemplates || [];
+  async cloneVolumes(configs: VolumeTargetConfig[]) {
+    return this.replaceVolumeBackings(configs, { migrate: false });
+  }
 
-    // Reuse prepareVolumeMigration — it handles PVC lookup, naming, and DVT building.
-    // skipBlankDv: true — for stopped VMs, CDI must create the DV from the DVT's pvc source.
+  /**
+   * Point the given volumes at new DataVolumes (live migration or clone).
+   *
+   * The change is built from the VM as it is now on the server, not from the watched copy
+   * (which may be stale), and the patch carries its resourceVersion so a concurrent change
+   * makes the API server reject it (409) instead of being silently overwritten.
+   */
+  private async replaceVolumeBackings(
+    configs: VolumeTargetConfig[],
+    { migrate }: { migrate: boolean }
+  ) {
+    const current = await ApiProxy.request(
+      `/apis/kubevirt.io/v1/namespaces/${encodeURIComponent(
+        this.getNamespace()
+      )}/virtualmachines/${encodeURIComponent(this.getName())}`
+    );
+    const volumes: VMVolume[] = current?.spec?.template?.spec?.volumes || [];
+
+    // Prepare all volumes in parallel.
+    // Clone (stopped VM): skip the blank DV — CDI must create the DV from the DVT's pvc source.
     const preparations = await Promise.all(
       configs.map(c =>
-        this.prepareVolumeMigration(c.volumeName, c.storageClass, c.accessMode, c.volumeMode, {
-          skipBlankDv: true,
-        })
+        this.prepareVolumeMigration(
+          volumes,
+          c.volumeName,
+          c.storageClass,
+          c.accessMode,
+          c.volumeMode,
+          { skipBlankDv: !migrate }
+        )
       )
     );
-    const oldPvcNames = new Set(preparations.map(p => p.pvcName));
-    const filteredDvts = dataVolumeTemplates.filter(
-      (dvt: { metadata?: { name?: string } }) => !oldPvcNames.has(dvt.metadata?.name)
-    );
-    const newDvts = preparations.map(p => p.dvt);
 
-    const cloneMap = new Map(preparations.map(p => [p.volumeName, p.migrationDvtName]));
-    const newVolumes = volumes.map((v: VMVolume) => {
-      const newName = cloneMap.get(v.name);
-      if (!newName) return v;
-      return { name: v.name, dataVolume: { name: newName } };
-    });
-
-    // No updateVolumesStrategy since VM is stopped
-    const patch = {
-      spec: {
-        dataVolumeTemplates: [...filteredDvts, ...newDvts],
-        template: { spec: { volumes: newVolumes } },
-      },
-    };
+    const patch = buildVolumeReplacementPatch(current, preparations, { migrate });
 
     const result = await this.patch(patch);
     if (result) {
