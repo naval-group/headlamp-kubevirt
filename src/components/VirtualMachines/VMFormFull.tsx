@@ -44,6 +44,15 @@ import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
+import {
+  getGuestMemory,
+  hugepagesMemoryError,
+  MemoryUnit,
+  quantityToBytes,
+  toFormMemory,
+  vmMemoryError,
+  withGuestMemory,
+} from '../../utils/vmMemory';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -349,11 +358,11 @@ export default function VMFormFull({
 
   // Custom CPU/Memory
   const customCpu = resource.spec?.template?.spec?.domain?.cpu?.cores?.toString() || '2';
-  const customMemoryValue =
-    resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
-  const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
-  const customMemory = customMemoryMatch ? customMemoryMatch[1] : '4';
-  const customMemoryUnit = (customMemoryMatch ? customMemoryMatch[2] : 'Gi') as 'Mi' | 'Gi';
+  // Guest memory: memory.guest (older VMs: resources.requests/limits.memory)
+  const guestMemory = getGuestMemory(resource.spec?.template?.spec?.domain);
+  const customMemoryForm = toFormMemory(guestMemory);
+  const customMemory = customMemoryForm?.value ?? '';
+  const customMemoryUnit: MemoryUnit = customMemoryForm?.unit ?? 'Gi';
 
   // Advanced CPU topology
   const cpuTopology = resource.spec?.template?.spec?.domain?.cpu;
@@ -663,6 +672,9 @@ export default function VMFormFull({
     !!resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi?.persistent;
   const isUefi = firmwareType === 'uefi';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
+  const memoryHugepagesError = hugepagesMemoryError(guestMemory, hugepages);
+  // Same check as the dialog's Save (validateVM), so what the form shows is what blocks saving
+  const memoryError = vmMemoryError(resource.spec?.template?.spec?.domain);
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
   // Performance
@@ -1072,28 +1084,6 @@ export default function VMFormFull({
     });
   };
 
-  const updateResources = (updates: KubeResourceBuilder) => {
-    onChange({
-      ...resource,
-      spec: {
-        ...resource.spec,
-        template: {
-          ...resource.spec?.template,
-          spec: {
-            ...resource.spec?.template?.spec,
-            domain: {
-              ...resource.spec?.template?.spec?.domain,
-              resources: {
-                ...resource.spec?.template?.spec?.domain?.resources,
-                ...updates,
-              },
-            },
-          },
-        },
-      },
-    });
-  };
-
   // Handler functions
   const handleNameChange = (value: string) => {
     // Just update the name; the boot volume useEffect below keeps
@@ -1232,9 +1222,10 @@ export default function VMFormFull({
       // Clear custom resources, set placeholder instancetype
       const newSpec = { ...resource.spec };
       if (newSpec.template?.spec?.domain) {
-        const domain = { ...newSpec.template.spec.domain };
+        let domain = { ...newSpec.template.spec.domain };
         delete domain.cpu;
         delete domain.resources;
+        domain = withGuestMemory(domain, undefined);
         newSpec.template = {
           ...newSpec.template,
           spec: {
@@ -1268,10 +1259,9 @@ export default function VMFormFull({
                 cpu: {
                   cores: 2,
                 },
-                resources: {
-                  requests: {
-                    memory: '2Gi',
-                  },
+                memory: {
+                  ...newSpec.template?.spec?.domain?.memory,
+                  guest: '2Gi',
                 },
               },
             },
@@ -1305,12 +1295,58 @@ export default function VMFormFull({
     }
   };
 
-  const handleCustomMemoryChange = (value: string, unit: 'Mi' | 'Gi') => {
+  // The domain as loaded (before this edit): withGuestMemory decides which memory request and
+  // limit follow the guest memory from it, not from the half-edited value. Taken again when a
+  // different VM or a newer copy arrives: the edit dialog can first render the VM it showed
+  // last and only then switch to the one being edited.
+  const loadedKey = `${resource.metadata?.uid ?? ''}/${resource.metadata?.resourceVersion ?? ''}`;
+  const initialDomainRef = React.useRef({
+    key: loadedKey,
+    domain: resource.spec?.template?.spec?.domain,
+  });
+  if (initialDomainRef.current.key !== loadedKey) {
+    initialDomainRef.current = { key: loadedKey, domain: resource.spec?.template?.spec?.domain };
+  }
+  // Text in the memory box while it is being edited. The spec only takes whole numbers above 0,
+  // so without this the box could not be emptied to type a new value (2 -> "" -> 3 became 23).
+  const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
+  // Unit shown while editing. Kept fixed while the box has focus: worked out from the saved value
+  // it could change mid-typing (1024 MiB is exactly 1 GiB, so the next digit would be in GiB).
+  const [memoryUnitDraft, setMemoryUnitDraft] = useState<MemoryUnit | null>(null);
+  const shownMemoryUnit: MemoryUnit = memoryUnitDraft ?? customMemoryUnit;
+
+  // Changing the unit keeps the same amount of memory (2 GiB -> 2048 MiB). A value that cannot be
+  // shown exactly in the new unit (e.g. 1536 MiB in GiB, or 4G) empties the box for a new value.
+  const handleMemoryUnitChange = (unit: MemoryUnit) => {
+    setMemoryUnitDraft(unit);
+    const bytes = quantityToBytes(guestMemory);
+    const size = unit === 'Gi' ? 2 ** 30 : 2 ** 20;
+    if (bytes && bytes % size === 0) {
+      const value = String(bytes / size);
+      setMemoryDraft(value);
+      handleCustomMemoryChange(value, unit);
+    } else {
+      setMemoryDraft('');
+    }
+  };
+
+  const handleCustomMemoryChange = (value: string, unit: MemoryUnit) => {
     const amount = parseInt(value);
     if (!isNaN(amount) && amount > 0) {
-      updateResources({
-        requests: {
-          memory: `${amount}${unit}`,
+      // Replace the whole domain: a request or limit that withGuestMemory removed must go too
+      const domain = withGuestMemory(
+        resource.spec?.template?.spec?.domain || {},
+        `${amount}${unit}`,
+        initialDomainRef.current.domain
+      );
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          template: {
+            ...resource.spec?.template,
+            spec: { ...resource.spec?.template?.spec, domain },
+          },
         },
       });
     }
@@ -3041,8 +3077,8 @@ export default function VMFormFull({
         </Accordion>
       )}
 
-      {/* Resources Section */}
-      <Accordion sx={{ borderLeft: '3px solid #9c27b0' }}>
+      {/* Resources Section (open when the memory settings cannot be saved, to show why) */}
+      <Accordion defaultExpanded={!!memoryError} sx={{ borderLeft: '3px solid #9c27b0' }}>
         <AccordionSummary
           expandIcon={<Icon icon="mdi:chevron-down" />}
           sx={{ bgcolor: 'rgba(156, 39, 176, 0.06)' }}
@@ -3185,15 +3221,32 @@ export default function VMFormFull({
                   <TextField
                     fullWidth
                     label="Memory"
-                    value={customMemory}
-                    onChange={e => handleCustomMemoryChange(e.target.value, customMemoryUnit)}
+                    value={memoryDraft ?? customMemory}
+                    onChange={e => {
+                      setMemoryDraft(e.target.value);
+                      handleCustomMemoryChange(e.target.value, shownMemoryUnit);
+                    }}
+                    onFocus={() => setMemoryUnitDraft(u => u ?? customMemoryUnit)}
+                    // Leaving the box: show the value that will be saved, in its own unit
+                    onBlur={() => {
+                      setMemoryDraft(null);
+                      setMemoryUnitDraft(null);
+                    }}
                     inputProps={{ min: 1, type: 'number' }}
+                    error={!!memoryError}
+                    helperText={
+                      memoryError ||
+                      (memoryDraft === ''
+                        ? `Enter the memory (${guestMemory || 'not set'} is kept until you do)`
+                        : undefined) ||
+                      (guestMemory && !customMemoryForm
+                        ? `Current: ${guestMemory} (shown as entered in the VM spec)`
+                        : 'Guest memory (spec.domain.memory.guest)')
+                    }
                   />
                   <Select
-                    value={customMemoryUnit}
-                    onChange={e =>
-                      handleCustomMemoryChange(customMemory, e.target.value as 'Mi' | 'Gi')
-                    }
+                    value={shownMemoryUnit}
+                    onChange={e => handleMemoryUnitChange(e.target.value as MemoryUnit)}
                     sx={{ minWidth: 80 }}
                   >
                     <MenuItem value="Mi">MiB</MenuItem>
@@ -5561,6 +5614,11 @@ export default function VMFormFull({
                 Pre-allocates large memory pages for the VM — reduces TLB misses and improves
                 performance. Requires hugepages to be configured on the host nodes.
               </Typography>
+              {memoryHugepagesError && (
+                <Typography variant="caption" color="error" sx={{ mt: 0.5, display: 'block' }}>
+                  {memoryHugepagesError}
+                </Typography>
+              )}
             </FormControl>
           </Box>
 
