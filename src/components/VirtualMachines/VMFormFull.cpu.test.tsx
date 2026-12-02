@@ -69,4 +69,49 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
       serial: 's-1',
     });
   });
+
+  it('simple mode shows the total vCPUs and setting it removes sockets and threads', () => {
+    const start = vm();
+    start.spec.template.spec.domain.cpu = { cores: 1, sockets: 4, threads: 2, model: 'host-model' };
+    const latest = { current: start };
+    function Harness() {
+      const [resource, setResource] = useState(start);
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Harness />);
+    fireEvent.click(screen.getByText('« Simple mode'));
+    expect(screen.getByLabelText('vCPU')).toHaveValue(8);
+    fireEvent.change(screen.getByLabelText('vCPU'), { target: { value: '4' } });
+    expect(latest.current.spec.template.spec.domain.cpu).toEqual({ cores: 4, model: 'host-model' });
+  });
+
+  it('shows UEFI with Secure Boot for EFI without secureBoot: false (the KubeVirt default)', () => {
+    const start = vm();
+    start.spec.template.spec.domain.firmware = { uuid: 'u-1', bootloader: { efi: {} } };
+    const latest = { current: start };
+    function Harness() {
+      const [resource, setResource] = useState(start);
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Harness />);
+    expect(screen.getByText('UEFI with Secure Boot')).toBeInTheDocument();
+  });
 });

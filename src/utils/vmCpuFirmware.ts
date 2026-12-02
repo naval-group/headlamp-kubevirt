@@ -19,6 +19,18 @@ export function withCpuTopology(
   return out;
 }
 
+/**
+ * `cpu` for the simple vCPU field: `vcpus` cores on one socket with one thread. Sockets and threads
+ * are removed (else the VM would get cores x sockets x threads vCPUs, not the number shown); model,
+ * features and the other fields are kept.
+ */
+export function withSimpleVcpus(cpu: Obj | undefined, vcpus: number): Obj {
+  const out: Obj = { ...(cpu || {}), cores: vcpus };
+  delete out.sockets;
+  delete out.threads;
+  return out;
+}
+
 const NESTED_FEATURES = ['vmx', 'svm'];
 
 /**
@@ -38,6 +50,16 @@ export function withNestedVirtualization(cpu: Obj | undefined, enabled: boolean)
 }
 
 export type FirmwareType = 'bios' | 'uefi' | 'uefi-secure';
+
+/**
+ * The firmware type of a VM. KubeVirt enables Secure Boot on EFI unless `secureBoot` is false, so
+ * `efi: {}` is UEFI with Secure Boot.
+ */
+export function readFirmwareType(firmware: Obj | undefined): FirmwareType {
+  const efi = firmware?.bootloader?.efi;
+  if (!efi) return 'bios';
+  return efi.secureBoot === false ? 'uefi' : 'uefi-secure';
+}
 
 /** `firmware` with a BIOS or UEFI bootloader; uuid, serial and other firmware fields are kept. */
 export function withFirmwareType(firmware: Obj | undefined, type: FirmwareType): Obj | undefined {

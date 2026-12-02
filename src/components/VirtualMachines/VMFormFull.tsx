@@ -46,10 +46,12 @@ import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
   FirmwareType,
+  readFirmwareType,
   withCpuTopology,
   withEfiPersistent,
   withFirmwareType,
   withNestedVirtualization,
+  withSimpleVcpus,
 } from '../../utils/vmCpuFirmware';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
@@ -355,7 +357,11 @@ export default function VMFormFull({
   const runStrategyValue = resource.spec?.runStrategy || 'Always';
 
   // Custom CPU/Memory
-  const customCpu = resource.spec?.template?.spec?.domain?.cpu?.cores?.toString() || '2';
+  // Simple mode shows the total vCPUs (cores x sockets x threads), which is what the VM gets
+  const vmCpu = resource.spec?.template?.spec?.domain?.cpu;
+  const customCpu = vmCpu?.cores
+    ? String((vmCpu.cores || 1) * (vmCpu.sockets || 1) * (vmCpu.threads || 1))
+    : '2';
   const customMemoryValue =
     resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
   const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
@@ -654,9 +660,7 @@ export default function VMFormFull({
   const architecture =
     (resource.spec?.template?.spec?.architecture as VMArchitecture | undefined) ||
     DEFAULT_VM_ARCHITECTURE;
-  const firmwareType = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi
-    ? 'uefi'
-    : 'bios';
+  const firmwareType = readFirmwareType(resource.spec?.template?.spec?.domain?.firmware);
   const cpuModel = resource.spec?.template?.spec?.domain?.cpu?.model || '';
   const enableNestedVirtualization =
     resource.spec?.template?.spec?.domain?.cpu?.features?.some(
@@ -668,7 +672,7 @@ export default function VMFormFull({
   const enableTPM = !!resource.spec?.template?.spec?.domain?.devices?.tpm;
   const enableEfiPersistent =
     !!resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi?.persistent;
-  const isUefi = firmwareType === 'uefi';
+  const isUefi = firmwareType !== 'bios';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
@@ -1306,9 +1310,9 @@ export default function VMFormFull({
   const handleCustomCpuChange = (value: string) => {
     const cores = parseInt(value);
     if (!isNaN(cores) && cores > 0) {
-      // Keep model, features, dedicatedCpuPlacement, numa, ...
+      // One socket, one thread; keep model, features, dedicatedCpuPlacement, numa, ...
       updateDomain({
-        cpu: withCpuTopology(resource.spec?.template?.spec?.domain?.cpu, { cores }),
+        cpu: withSimpleVcpus(resource.spec?.template?.spec?.domain?.cpu, cores),
       });
     }
   };

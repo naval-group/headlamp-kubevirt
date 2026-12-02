@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  readFirmwareType,
   withCpuTopology,
   withEfiPersistent,
   withFirmwareType,
   withNestedVirtualization,
+  withSimpleVcpus,
 } from './vmCpuFirmware';
 
 const cpu = () => ({
@@ -67,5 +69,25 @@ describe('withEfiPersistent', () => {
       serial: 's-1',
       bootloader: { efi: { secureBoot: true, persistent: true } },
     });
+  });
+});
+
+describe('withSimpleVcpus', () => {
+  it('sets cores and removes sockets and threads, keeping the other fields', () => {
+    expect(withSimpleVcpus({ ...cpu(), sockets: 4, threads: 2 }, 4)).toEqual({
+      ...cpu(),
+      cores: 4,
+    });
+  });
+});
+
+describe('readFirmwareType', () => {
+  it('reads BIOS, UEFI and UEFI with Secure Boot (the KubeVirt default for EFI)', () => {
+    expect(readFirmwareType(undefined)).toBe('bios');
+    expect(readFirmwareType({ uuid: 'x' })).toBe('bios');
+    expect(readFirmwareType({ bootloader: { bios: {} } })).toBe('bios');
+    expect(readFirmwareType({ bootloader: { efi: {} } })).toBe('uefi-secure');
+    expect(readFirmwareType({ bootloader: { efi: { secureBoot: true } } })).toBe('uefi-secure');
+    expect(readFirmwareType({ bootloader: { efi: { secureBoot: false } } })).toBe('uefi');
   });
 });
