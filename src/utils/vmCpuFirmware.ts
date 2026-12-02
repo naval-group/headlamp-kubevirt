@@ -16,6 +16,10 @@ export function withCpuTopology(
   for (const key of ['cores', 'sockets', 'threads'] as const) {
     if (topology[key] !== undefined) out[key] = topology[key];
   }
+  // KubeVirt rejects more sockets than maxSockets (CPU hotplug): raise it if needed
+  if (out.maxSockets !== undefined && (out.sockets ?? 1) > out.maxSockets) {
+    out.maxSockets = out.sockets;
+  }
   return out;
 }
 
@@ -28,16 +32,12 @@ export function withSimpleVcpus(cpu: Obj | undefined, vcpus: number): Obj {
   const c = cpu || {};
   // A sockets-based layout (CPU hotplug: maxSockets, or sockets with one core and one thread)
   // keeps scaling sockets, so the change can be hot-plugged
-  // Only when each socket has one core and one thread, so sockets = vCPUs. maxSockets is raised
-  // if needed (KubeVirt rejects more sockets than maxSockets).
-  const socketsLayout =
-    (c.maxSockets !== undefined || c.sockets !== undefined) &&
-    (c.cores ?? 1) === 1 &&
-    (c.threads ?? 1) === 1;
-  if (socketsLayout) {
-    const out: Obj = { ...c, sockets: vcpus };
-    if (out.maxSockets !== undefined && out.maxSockets < vcpus) out.maxSockets = vcpus;
-    return out;
+  // A CPU-hotplug layout (maxSockets set, one core and one thread per socket) scales sockets, so
+  // the change can be hot-plugged; maxSockets is raised if needed (KubeVirt rejects more sockets
+  // than maxSockets). Any other layout gets cores: guests such as Windows client editions use
+  // only 1-2 sockets.
+  if (c.maxSockets !== undefined && (c.cores ?? 1) === 1 && (c.threads ?? 1) === 1) {
+    return { ...c, sockets: vcpus, maxSockets: Math.max(c.maxSockets, vcpus) };
   }
   const out: Obj = { ...c, cores: vcpus };
   delete out.sockets;

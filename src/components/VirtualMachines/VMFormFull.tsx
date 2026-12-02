@@ -665,7 +665,8 @@ export default function VMFormFull({
   const cpuModel = resource.spec?.template?.spec?.domain?.cpu?.model || '';
   const enableNestedVirtualization =
     resource.spec?.template?.spec?.domain?.cpu?.features?.some(
-      (f: KubeResourceBuilder) => f.name === 'vmx' || f.name === 'svm'
+      (f: KubeResourceBuilder) =>
+        (f.name === 'vmx' || f.name === 'svm') && f.policy !== 'disable' && f.policy !== 'forbid'
     ) || false;
   const machineType = resource.spec?.template?.spec?.domain?.machine?.type || '';
   const machineTypeOptions = MACHINE_TYPE_OPTIONS[architecture];
