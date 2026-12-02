@@ -793,6 +793,9 @@ export default function VMFormFull({
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [volumeSnapshots, setVolumeSnapshots] = useState<string[]>([]);
   const [dataVolumes, setDataVolumes] = useState<string[]>([]);
+  // Whether the namespace's DataVolumes and PVCs were listed (null until both answered)
+  const [dvListed, setDvListed] = useState<boolean | null>(null);
+  const [pvcListed, setPvcListed] = useState<boolean | null>(null);
   const [nodeLabels, setNodeLabels] = useState<string[]>([]); // Available node label keys
   const [cpuModelsByArchitecture, setCpuModelsByArchitecture] = useState<
     Record<VMArchitecture, string[]>
@@ -924,10 +927,13 @@ export default function VMFormFull({
           const pvcList =
             response?.items?.map((pvc: { metadata: { name: string } }) => pvc.metadata.name) || [];
           setPvcs(pvcList);
+          setPvcListed(true);
         }
       )
       .catch(err => {
-        if (!cancelled) console.error('Failed to fetch pvcs:', err);
+        if (cancelled) return;
+        console.error('Failed to fetch pvcs:', err);
+        setPvcListed(false);
       });
 
     // Fetch VolumeSnapshots
@@ -956,10 +962,13 @@ export default function VMFormFull({
           const dvList =
             response?.items?.map((dv: { metadata: { name: string } }) => dv.metadata.name) || [];
           setDataVolumes(dvList);
+          setDvListed(true);
         }
       )
       .catch(err => {
-        if (!cancelled) console.error('Failed to fetch datavolumes:', err);
+        if (cancelled) return;
+        console.error('Failed to fetch datavolumes:', err);
+        setDvListed(false);
       });
 
     return () => {
@@ -1562,10 +1571,15 @@ export default function VMFormFull({
   }, [showDiskForm, diskFormData.sourceType, diskFormData.sourceNamespace, namespace]);
 
   const startAddDisk = () => {
-    const diskNumber =
+    // First unused disk-<n> (a removed disk can leave a gap; any volume name counts)
+    const usedNames = new Set(
+      (resource.spec?.template?.spec?.volumes || []).map((v: KubeResourceBuilder) => v.name)
+    );
+    let diskNumber =
       currentAdditionalDisks.filter(
         d => !['configMap', 'secret', 'serviceAccount'].includes(d.sourceType)
       ).length + 1;
+    while (usedNames.has(`disk-${diskNumber}`)) diskNumber++;
     setDiskFormData({
       name: `disk-${diskNumber}`,
       sourceType: 'empty',
@@ -1582,11 +1596,16 @@ export default function VMFormFull({
   };
 
   // Editing a VM: a disk whose DataVolume (or PVC) already exists in the cluster cannot be
-  // re-sourced or resized through its template, which KubeVirt only uses to create it
-  const diskHasExistingDataVolume = (disk: AdditionalDisk) =>
-    editMode &&
-    !!disk.dataVolumeName &&
-    (dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName));
+  // re-sourced or resized through its template, which KubeVirt only uses to create it. Until
+  // both lists have loaded (or when listing is not allowed), every templated disk counts as
+  // existing.
+  const diskHasExistingDataVolume = (disk: AdditionalDisk) => {
+    if (!editMode || !disk.dataVolumeName || disk.sourceType === 'dataVolumeExisting') {
+      return false;
+    }
+    if (!dvListed || !pvcListed) return true;
+    return dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName);
+  };
   const lockDiskStorage =
     diskEditIndex !== null &&
     !!currentAdditionalDisks[diskEditIndex] &&
@@ -1601,6 +1620,17 @@ export default function VMFormFull({
   const saveDisk = () => {
     if (!diskFormData.name) {
       enqueueSnackbar('Disk name is required', { variant: 'error' });
+      return;
+    }
+    // Another volume with this name (KubeVirt rejects duplicates)
+    const editedName = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex]?.name : null;
+    if (
+      diskFormData.name !== editedName &&
+      (resource.spec?.template?.spec?.volumes || []).some(
+        (v: KubeResourceBuilder) => v.name === diskFormData.name
+      )
+    ) {
+      enqueueSnackbar(`A disk named "${diskFormData.name}" already exists`, { variant: 'error' });
       return;
     }
 
@@ -3669,9 +3699,11 @@ export default function VMFormFull({
                 {lockDiskStorage && (
                   <Grid item xs={12}>
                     <Alert severity="info">
-                      This disk&apos;s DataVolume already exists, so its source, size and storage
-                      settings cannot be changed here. To grow it, expand its PVC. To use another
-                      source, remove the disk and add a new one.
+                      {dvListed && pvcListed
+                        ? "This disk's DataVolume already exists"
+                        : "Could not check whether this disk's DataVolume exists"}
+                      , so its source, size and storage settings cannot be changed here. To grow it,
+                      expand its PVC. To use another source, remove the disk and add a new one.
                     </Alert>
                   </Grid>
                 )}

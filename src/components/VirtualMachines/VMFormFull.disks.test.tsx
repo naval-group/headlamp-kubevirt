@@ -1,16 +1,23 @@
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
+
+const listingFails = vi.hoisted(() => ({ value: false }));
+
+/** Let the form's list requests answer. */
+const listsLoaded = () => act(() => new Promise(r => setTimeout(r, 0)));
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   // The namespace has the DataVolume of the VM's "scratch" disk
   ApiProxy: {
     request: vi.fn((url: string) =>
-      Promise.resolve({
-        items: url.includes('/datavolumes') ? [{ metadata: { name: 'vm-a-scratch' } }] : [],
-      })
+      listingFails.value && url.includes('/datavolumes')
+        ? Promise.reject(new Error('forbidden'))
+        : Promise.resolve({
+            items: url.includes('/datavolumes') ? [{ metadata: { name: 'vm-a-scratch' } }] : [],
+          })
     ),
   },
   K8s: { useCluster: () => 'site-a' },
@@ -144,11 +151,12 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(await screen.findByText(/DataVolume already exists/)).toBeInTheDocument();
   });
 
-  it('a disk whose DataVolume does not exist yet is not locked', () => {
+  it('a disk whose DataVolume does not exist yet is not locked', async () => {
     const vm = vmWithDisks();
     vm.spec.dataVolumeTemplates[0].metadata.name = 'vm-a-new';
     vm.spec.template.spec.volumes[3].dataVolume.name = 'vm-a-new';
     renderForm(vm);
+    await listsLoaded();
     fireEvent.click(rowButtons('scratch')[0]); // pencil
     expect(screen.queryByText(/DataVolume already exists/)).not.toBeInTheDocument();
   });
@@ -225,5 +233,30 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(latest.current.spec.template.spec.volumes).toEqual([
       { name: 'copy', dataVolume: { name: 'vm-a-copy' } },
     ]);
+  });
+
+  it('locks templated disks when the DataVolumes cannot be listed', async () => {
+    listingFails.value = true;
+    try {
+      const vm = vmWithDisks();
+      vm.spec.dataVolumeTemplates[0].metadata.name = 'vm-a-new';
+      vm.spec.template.spec.volumes[3].dataVolume.name = 'vm-a-new';
+      renderForm(vm);
+      await listsLoaded();
+      fireEvent.click(rowButtons('scratch')[0]); // pencil
+      expect(screen.getByText(/Could not check/)).toBeInTheDocument();
+    } finally {
+      listingFails.value = false;
+    }
+  });
+
+  it('a new disk gets an unused name', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({ name: 'disk-5', emptyDisk: { capacity: '1Gi' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'disk-5', disk: { bus: 'virtio' } });
+    renderForm(vm);
+    // 4 listed disks + 1: disk-5 is taken, so disk-6
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    expect(screen.getByDisplayValue('disk-6')).toBeInTheDocument();
   });
 });
