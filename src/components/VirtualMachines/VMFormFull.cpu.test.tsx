@@ -113,10 +113,11 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
     }
     render(<Harness />);
     expect(screen.getByText('UEFI with Secure Boot')).toBeInTheDocument();
-    // Secure Boot needs SMM, so SMM cannot be turned off
+    // SMM is not set: shown as off, with a warning, and it can be turned on
     const smm = screen.getByLabelText('System Management Mode (SMM)');
-    expect(smm).toBeChecked();
-    expect(smm).toBeDisabled();
+    expect(smm).not.toBeChecked();
+    expect(smm).not.toBeDisabled();
+    expect(screen.getByText(/Secure Boot is on but SMM is not/)).toBeInTheDocument();
   });
 
   it('choosing UEFI with Secure Boot also enables SMM and keeps other features', () => {

@@ -22,10 +22,17 @@ export function withCpuTopology(
 /**
  * `cpu` for the simple vCPU field: `vcpus` cores on one socket with one thread. Sockets and threads
  * are removed (else the VM would get cores x sockets x threads vCPUs, not the number shown); model,
- * features and the other fields are kept.
+ * features and the other fields are kept. A sockets-based layout scales sockets instead.
  */
 export function withSimpleVcpus(cpu: Obj | undefined, vcpus: number): Obj {
-  const out: Obj = { ...(cpu || {}), cores: vcpus };
+  const c = cpu || {};
+  // A sockets-based layout (CPU hotplug: maxSockets, or sockets with one core and one thread)
+  // keeps scaling sockets, so the change can be hot-plugged
+  const socketsLayout =
+    c.maxSockets !== undefined ||
+    (c.sockets !== undefined && (c.cores ?? 1) === 1 && (c.threads ?? 1) === 1);
+  if (socketsLayout) return { ...c, sockets: vcpus };
+  const out: Obj = { ...c, cores: vcpus };
   delete out.sockets;
   delete out.threads;
   return out;

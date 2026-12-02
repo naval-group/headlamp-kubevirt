@@ -91,3 +91,17 @@ describe('readFirmwareType', () => {
     expect(readFirmwareType({ bootloader: { efi: { secureBoot: false } } })).toBe('uefi');
   });
 });
+
+describe('withSimpleVcpus with a sockets layout (CPU hotplug)', () => {
+  it('scales sockets and keeps maxSockets', () => {
+    expect(withSimpleVcpus({ sockets: 4, maxSockets: 16 }, 6)).toEqual({
+      sockets: 6,
+      maxSockets: 16,
+    });
+    expect(withSimpleVcpus({ sockets: 4, cores: 1, model: 'x' }, 2)).toEqual({
+      sockets: 2,
+      cores: 1,
+      model: 'x',
+    });
+  });
+});

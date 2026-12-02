@@ -5781,9 +5781,9 @@ export default function VMFormFull({
               <FormControlLabel
                 control={
                   <Checkbox
-                    checked={enableSmm || firmwareType === 'uefi-secure'}
-                    // Secure Boot needs SMM: it cannot be turned off while Secure Boot is on
-                    disabled={firmwareType === 'uefi-secure'}
+                    checked={enableSmm}
+                    // Secure Boot needs SMM: once on, it cannot be turned off while Secure Boot is
+                    disabled={firmwareType === 'uefi-secure' && enableSmm}
                     onChange={e => handleSmmChange(e.target.checked)}
                   />
                 }
@@ -5793,6 +5793,11 @@ export default function VMFormFull({
                 Required for UEFI Secure Boot — enables the System Management Mode firmware
                 interface
               </Typography>
+              {firmwareType === 'uefi-secure' && !enableSmm && (
+                <Typography variant="caption" color="warning.main" sx={{ display: 'block', ml: 4 }}>
+                  Secure Boot is on but SMM is not: turn SMM on, or the VM may be rejected
+                </Typography>
+              )}
             </Box>
           </Box>
 
