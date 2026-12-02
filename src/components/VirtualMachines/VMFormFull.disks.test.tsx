@@ -1,11 +1,18 @@
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
-  ApiProxy: { request: vi.fn().mockResolvedValue({ items: [] }) },
+  // The namespace has the DataVolume of the VM's "scratch" disk
+  ApiProxy: {
+    request: vi.fn((url: string) =>
+      Promise.resolve({
+        items: url.includes('/datavolumes') ? [{ metadata: { name: 'vm-a-scratch' } }] : [],
+      })
+    ),
+  },
   K8s: { useCluster: () => 'site-a' },
 }));
 vi.mock('../BootableVolumes/DataSource', () => ({ default: { useList: () => ({ items: [] }) } }));
@@ -130,10 +137,56 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(screen.queryByText('vm-a-root')).not.toBeInTheDocument();
   });
 
-  it('an existing DataVolume disk shows that its source and size cannot be changed', () => {
+  it('a disk whose DataVolume exists shows that its source and size cannot be changed', async () => {
+    renderForm(vmWithDisks());
+    await screen.findByText('vm-a-scratch', {}, { timeout: 5000 }).catch(() => undefined);
+    fireEvent.click(rowButtons('scratch')[0]); // pencil
+    expect(await screen.findByText(/DataVolume already exists/)).toBeInTheDocument();
+  });
+
+  it('a disk whose DataVolume does not exist yet is not locked', () => {
+    const vm = vmWithDisks();
+    vm.spec.dataVolumeTemplates[0].metadata.name = 'vm-a-new';
+    vm.spec.template.spec.volumes[3].dataVolume.name = 'vm-a-new';
+    renderForm(vm);
+    fireEvent.click(rowButtons('scratch')[0]); // pencil
+    expect(screen.queryByText(/DataVolume already exists/)).not.toBeInTheDocument();
+  });
+
+  it('saving a CD-ROM or LUN without a bus does not set one', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'iso',
+      persistentVolumeClaim: { claimName: 'iso' },
+    });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'iso', cdrom: {} });
+    const latest = renderForm(vm);
+    fireEvent.click(rowButtons('iso')[0]); // pencil
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(
+      latest.current.spec.template.spec.domain.devices.disks.find((d: Resource) => d.name === 'iso')
+    ).toEqual({ name: 'iso', cdrom: {} });
+  });
+
+  it('remove buttons are disabled while a disk is being edited', () => {
     renderForm(vmWithDisks());
     fireEvent.click(rowButtons('scratch')[0]); // pencil
-    expect(screen.getByText(/DataVolume already exists/)).toBeInTheDocument();
+    expect(rowButtons('bootstrap-data')[1]).toBeDisabled();
+  });
+
+  it('switching an edited disk to a DataVolume import starts with an HTTP URL field', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({ name: 'tmp', emptyDisk: { capacity: '10Gi' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'tmp', disk: { bus: 'virtio' } });
+    renderForm(vm);
+    fireEvent.click(rowButtons('tmp')[0]); // pencil
+    const sourceSelect = screen
+      .getAllByText('Empty Disk')
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(sourceSelect);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('DataVolume (Import New)'));
+    expect(screen.getByPlaceholderText('https://example.com/disk-image.iso')).toBeInTheDocument();
   });
 
   it('changing the size of an empty disk is saved', () => {

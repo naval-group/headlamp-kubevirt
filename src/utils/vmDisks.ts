@@ -29,8 +29,11 @@ export function isBootOrCloudInitVolume(volume: Obj, dvts: Obj[] = []): boolean 
   if (name === 'cloudinitdisk' || name.endsWith('-boot-volume') || OS_DISK_NAME.test(name)) {
     return true;
   }
+  // Only the one boot DataVolumeTemplate (the first, as in the boot section): other disks
+  // cloned from a DataSource are additional disks
   const dvName = volume?.dataVolume?.name;
-  return !!dvName && dvts.some(d => d?.metadata?.name === dvName && isBootDvt(d));
+  const bootDvt = dvts.find(isBootDvt);
+  return !!dvName && bootDvt?.metadata?.name === dvName;
 }
 
 /** Device kinds a disk can have; the form only edits the bus of whichever is set. */
@@ -112,31 +115,41 @@ export function diskStorageChanged(before: Obj, after: Obj): boolean {
   return differs(before, after, STORAGE_FIELDS);
 }
 
+interface DiskStorage {
+  size?: string;
+  storageClass?: string;
+  accessMode?: string;
+  volumeMode?: string;
+  preallocation?: boolean;
+}
+
 /**
- * A DataVolumeTemplate with the disk form's size and storage settings applied; its source and
- * every other field are kept.
+ * A DataVolumeTemplate with the storage settings changed between `before` and `after` applied.
+ * Settings the user did not change are not written, so a template that leaves the access and
+ * volume mode to the StorageProfile keeps doing so. The source and every other field are kept;
+ * an older template with `spec.pvc` instead of `spec.storage` is changed in `spec.pvc`.
  */
-export function withDvtStorage(
-  dvt: Obj,
-  disk: {
-    size?: string;
-    storageClass?: string;
-    accessMode?: string;
-    volumeMode?: string;
-    preallocation?: boolean;
+export function withDvtStorage(dvt: Obj, before: DiskStorage, after: DiskStorage): Obj {
+  const key = dvt.spec?.pvc && !dvt.spec?.storage ? 'pvc' : 'storage';
+  const storage: Obj = { ...(dvt.spec?.[key] || {}) };
+  const changed = (k: keyof DiskStorage) => (before[k] || undefined) !== (after[k] || undefined);
+  if (changed('size')) {
+    storage.resources = {
+      ...(storage.resources || {}),
+      requests: { ...(storage.resources?.requests || {}), storage: after.size || '10Gi' },
+    };
   }
-): Obj {
-  const storage: Obj = { ...(dvt.spec?.storage || {}) };
-  storage.resources = {
-    ...(storage.resources || {}),
-    requests: { ...(storage.resources?.requests || {}), storage: disk.size || '10Gi' },
-  };
-  if (disk.storageClass && disk.storageClass !== '-') storage.storageClassName = disk.storageClass;
-  else delete storage.storageClassName;
-  if (disk.accessMode) storage.accessModes = [disk.accessMode];
-  if (disk.volumeMode) storage.volumeMode = disk.volumeMode;
-  const spec: Obj = { ...(dvt.spec || {}), storage };
-  if (disk.preallocation) spec.preallocation = true;
-  else delete spec.preallocation;
+  if (changed('storageClass')) {
+    if (after.storageClass && after.storageClass !== '-') {
+      storage.storageClassName = after.storageClass;
+    } else delete storage.storageClassName;
+  }
+  if (changed('accessMode') && after.accessMode) storage.accessModes = [after.accessMode];
+  if (changed('volumeMode') && after.volumeMode) storage.volumeMode = after.volumeMode;
+  const spec: Obj = { ...(dvt.spec || {}), [key]: storage };
+  if (changed('preallocation')) {
+    if (after.preallocation) spec.preallocation = true;
+    else delete spec.preallocation;
+  }
   return { ...dvt, spec };
 }

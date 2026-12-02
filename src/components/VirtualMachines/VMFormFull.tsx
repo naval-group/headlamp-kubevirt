@@ -143,8 +143,8 @@ interface AdditionalDisk {
   dataVolumeUrl?: string;
   /** The device kind of an existing disk: the form keeps it (a lun stays a lun) */
   deviceKind?: 'disk' | 'lun' | 'cdrom';
-  /** Editing a VM: the disk's DataVolume already exists, so its source and storage are fixed */
-  existingDataVolume?: boolean;
+  /** The DataVolume the disk's volume uses, if any */
+  dataVolumeName?: string;
 }
 
 interface NodeSelectorEntry {
@@ -410,16 +410,6 @@ export default function VMFormFull({
     resource.spec?.template?.spec?.domain?.rebootPolicy || 'Reboot'
   );
 
-  // Editing a VM: the DataVolumeTemplates it had when the form opened (their DataVolumes exist)
-  const initialDvtNames = React.useRef<Set<string> | null>(null);
-  if (initialDvtNames.current === null) {
-    initialDvtNames.current = new Set(
-      (resource.spec?.dataVolumeTemplates || []).map(
-        (d: KubeResourceBuilder) => d.metadata?.name as string
-      )
-    );
-  }
-
   // Parse additional disks from resource (excluding special boot volumes like cloudinitdisk and rootdisk)
   const currentAdditionalDisks: AdditionalDisk[] = React.useMemo(() => {
     const volumes = resource.spec?.template?.spec?.volumes || [];
@@ -433,8 +423,12 @@ export default function VMFormFull({
 
     return additionalVolumes.map((vol: KubeResourceBuilder) => {
       const diskDevice = disks.find((d: KubeResourceBuilder) => d.name === vol.name);
+      // KubeVirt's default bus: sata for a CD-ROM, scsi for a LUN, virtio for a disk
       const bus =
-        diskDevice?.disk?.bus || diskDevice?.lun?.bus || diskDevice?.cdrom?.bus || 'virtio';
+        diskDevice?.disk?.bus ||
+        diskDevice?.lun?.bus ||
+        diskDevice?.cdrom?.bus ||
+        (diskDevice?.cdrom ? 'sata' : diskDevice?.lun ? 'scsi' : 'virtio');
 
       // Determine source type from volume structure
       let sourceType: AdditionalDisk['sourceType'] = 'empty';
@@ -494,10 +488,12 @@ export default function VMFormFull({
         }
         if (dvt) {
           // Get storage details from DVT
-          dvtSize = dvt.spec?.storage?.resources?.requests?.storage;
-          dvtStorageClass = dvt.spec?.storage?.storageClassName;
-          dvtAccessMode = dvt.spec?.storage?.accessModes?.[0];
-          dvtVolumeMode = dvt.spec?.storage?.volumeMode;
+          // Older DataVolumes use spec.pvc instead of spec.storage
+          const dvtStorage = dvt.spec?.storage || dvt.spec?.pvc;
+          dvtSize = dvtStorage?.resources?.requests?.storage;
+          dvtStorageClass = dvtStorage?.storageClassName;
+          dvtAccessMode = dvtStorage?.accessModes?.[0];
+          dvtVolumeMode = dvtStorage?.volumeMode;
           dvtPreallocation = dvt.spec?.preallocation;
         }
       } else if (vol.ephemeral) {
@@ -533,8 +529,7 @@ export default function VMFormFull({
         dataVolumeSourceType,
         dataVolumeUrl,
         deviceKind: diskDevice?.lun ? 'lun' : diskDevice?.cdrom ? 'cdrom' : 'disk',
-        existingDataVolume:
-          editMode && !!vol.dataVolume && !!initialDvtNames.current?.has(vol.dataVolume.name),
+        dataVolumeName: vol.dataVolume?.name,
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1557,7 +1552,8 @@ export default function VMFormFull({
 
     // Initialize dataVolumeSourceType to 'http' for a new import (an existing disk keeps its source)
     if (
-      diskEditIndex === null &&
+      (diskEditIndex === null ||
+        currentAdditionalDisks[diskEditIndex]?.sourceType !== 'dataVolume') &&
       diskFormData.sourceType === 'dataVolume' &&
       !diskFormData.dataVolumeSourceType
     ) {
@@ -1585,8 +1581,16 @@ export default function VMFormFull({
     setShowDiskForm(true);
   };
 
-  // An existing VM's DataVolume cannot be re-sourced or resized through its template
-  const lockDiskStorage = diskEditIndex !== null && !!diskFormData.existingDataVolume;
+  // Editing a VM: a disk whose DataVolume (or PVC) already exists in the cluster cannot be
+  // re-sourced or resized through its template, which KubeVirt only uses to create it
+  const diskHasExistingDataVolume = (disk: AdditionalDisk) =>
+    editMode &&
+    !!disk.dataVolumeName &&
+    (dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName));
+  const lockDiskStorage =
+    diskEditIndex !== null &&
+    !!currentAdditionalDisks[diskEditIndex] &&
+    diskHasExistingDataVolume(currentAdditionalDisks[diskEditIndex]);
 
   const startEditDisk = (index: number) => {
     setDiskFormData({ ...currentAdditionalDisks[index] });
@@ -1629,10 +1633,14 @@ export default function VMFormFull({
       );
       let newDataVolumeTemplates = dataVolumeTemplates;
       const keptDvName = keepVolume ? oldVolume?.dataVolume?.name : undefined;
-      if (keptDvName && !oldDisk.existingDataVolume && diskStorageChanged(oldDisk, diskFormData)) {
-        // A DataVolume not created yet: its template takes the new size and storage settings
+      if (
+        keptDvName &&
+        !diskHasExistingDataVolume(oldDisk) &&
+        diskStorageChanged(oldDisk, diskFormData)
+      ) {
+        // A DataVolume not created yet: its template takes the changed size and storage settings
         newDataVolumeTemplates = dataVolumeTemplates.map((d: KubeResourceBuilder) =>
-          d.metadata?.name === keptDvName ? withDvtStorage(d, diskFormData) : d
+          d.metadata?.name === keptDvName ? withDvtStorage(d, oldDisk, diskFormData) : d
         );
       }
       if (oldVolume && !keepVolume) {
@@ -1660,7 +1668,8 @@ export default function VMFormFull({
           diskFormData.volumeMode !== oldDisk.volumeMode || diskFormData.serial !== oldDisk.serial;
         const device = updateDiskDevice(oldDevice, {
           name: diskFormData.name,
-          bus: diskFormData.bus,
+          // Only a changed bus is written: an unset bus keeps KubeVirt's default for the kind
+          bus: diskFormData.bus !== oldDisk.bus ? diskFormData.bus : undefined,
           serial: serialChanged
             ? diskFormData.volumeMode === 'Block'
               ? diskFormData.serial || null
@@ -3596,7 +3605,11 @@ export default function VMFormFull({
                       <IconButton size="small" onClick={() => startEditDisk(index)}>
                         <Icon icon="mdi:pencil" />
                       </IconButton>
-                      <IconButton size="small" onClick={() => removeDisk(index)}>
+                      <IconButton
+                        size="small"
+                        onClick={() => removeDisk(index)}
+                        disabled={showDiskForm}
+                      >
                         <Icon icon="mdi:delete" />
                       </IconButton>
                     </TableCell>
@@ -4461,7 +4474,11 @@ export default function VMFormFull({
                         )}
                       </TableCell>
                       <TableCell align="right">
-                        <IconButton size="small" onClick={() => removeDisk(realIndex)}>
+                        <IconButton
+                          size="small"
+                          onClick={() => removeDisk(realIndex)}
+                          disabled={showDiskForm}
+                        >
                           <Icon icon="mdi:delete" />
                         </IconButton>
                       </TableCell>

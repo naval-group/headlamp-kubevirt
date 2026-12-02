@@ -32,6 +32,17 @@ describe('isBootOrCloudInitVolume', () => {
       false
     );
     expect(isBootOrCloudInitVolume({ name: 'rootfs-backup', emptyDisk: {} })).toBe(false);
+    // A second disk cloned from a DataSource is not the boot disk
+    const twoSourceRefs = [
+      dvts[0],
+      { metadata: { name: 'vm-a-drivers' }, spec: { sourceRef: {} } },
+    ];
+    expect(
+      isBootOrCloudInitVolume(
+        { name: 'drivers', dataVolume: { name: 'vm-a-drivers' } },
+        twoSourceRefs
+      )
+    ).toBe(false);
     expect(isBootOrCloudInitVolume({ name: 'data', dataVolume: { name: 'vm-a-data' } }, dvts)).toBe(
       false
     );
@@ -101,24 +112,34 @@ describe('diskSourceChanged / diskStorageChanged', () => {
 });
 
 describe('withDvtStorage', () => {
-  it('changes only the storage settings and keeps the source', () => {
-    const dvt = {
+  const dvt = {
+    metadata: { name: 'vm-d' },
+    spec: {
+      source: { pvc: { name: 'golden', namespace: 'img' } },
+      storage: { resources: { requests: { storage: '10Gi' } } },
+    },
+  };
+  const before = { size: '10Gi', accessMode: 'ReadWriteOnce', volumeMode: 'Filesystem' };
+  it('writes only what changed, leaving access and volume mode to the StorageProfile', () => {
+    expect(withDvtStorage(dvt, before, { ...before, size: '50Gi' })).toEqual({
       metadata: { name: 'vm-d' },
       spec: {
         source: { pvc: { name: 'golden', namespace: 'img' } },
-        storage: { resources: { requests: { storage: '10Gi' } }, volumeMode: 'Block' },
+        storage: { resources: { requests: { storage: '50Gi' } } },
       },
+    });
+    expect(
+      withDvtStorage(dvt, before, { ...before, accessMode: 'ReadWriteMany' }).spec.storage
+    ).toEqual({ resources: { requests: { storage: '10Gi' } }, accessModes: ['ReadWriteMany'] });
+  });
+  it('changes spec.pvc of an older template instead of adding spec.storage', () => {
+    const old = {
+      metadata: { name: 'x' },
+      spec: { source: { blank: {} }, pvc: { resources: { requests: { storage: '50Gi' } } } },
     };
-    expect(withDvtStorage(dvt, { size: '50Gi', accessMode: 'ReadWriteMany' })).toEqual({
-      metadata: { name: 'vm-d' },
-      spec: {
-        source: { pvc: { name: 'golden', namespace: 'img' } },
-        storage: {
-          resources: { requests: { storage: '50Gi' } },
-          volumeMode: 'Block',
-          accessModes: ['ReadWriteMany'],
-        },
-      },
+    expect(withDvtStorage(old, { size: '50Gi' }, { size: '60Gi' }).spec).toEqual({
+      source: { blank: {} },
+      pvc: { resources: { requests: { storage: '60Gi' } } },
     });
   });
 });
