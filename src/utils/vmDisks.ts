@@ -16,13 +16,19 @@ export function isBootDvt(dvt: Obj | undefined): boolean {
 /**
  * Whether a volume is shown in the boot or cloud-init sections instead of the additional-disk
  * list: the cloud-init volume, the form's own boot disk ("rootdisk" or "<vm>-boot-volume") and the
- * volume of the boot DataVolumeTemplate. Other names, even if they contain "root" or "boot"
- * (e.g. "bootstrap-data"), are additional disks.
+ * volume of the boot DataVolumeTemplate, and OS disks named like "<vm>-root" (the VM's root disk,
+ * which the form has always kept out of the list so it cannot be removed by mistake). Other names
+ * that only contain "root" or "boot" (e.g. "bootstrap-data") are additional disks.
  */
+/** OS disk names: "root", "rootdisk", "boot", "bootdisk", alone or after a "-"/"_" prefix. */
+const OS_DISK_NAME = /(^|[-_])(root|rootdisk|boot|bootdisk)$/;
+
 export function isBootOrCloudInitVolume(volume: Obj, dvts: Obj[] = []): boolean {
   if (volume?.cloudInitNoCloud || volume?.cloudInitConfigDrive) return true;
   const name: string = volume?.name || '';
-  if (name === 'cloudinitdisk' || name === 'rootdisk' || name.endsWith('-boot-volume')) return true;
+  if (name === 'cloudinitdisk' || name.endsWith('-boot-volume') || OS_DISK_NAME.test(name)) {
+    return true;
+  }
   const dvName = volume?.dataVolume?.name;
   return !!dvName && dvts.some(d => d?.metadata?.name === dvName && isBootDvt(d));
 }
@@ -72,4 +78,65 @@ export function dvtsAfterRemovingVolume(volume: Obj, volumes: Obj[], dvts: Obj[]
   const stillUsed = volumes.some(v => v !== volume && v?.dataVolume?.name === dvName);
   if (stillUsed) return dvts;
   return dvts.filter(d => d?.metadata?.name !== dvName);
+}
+
+/** The disk form fields that select where a disk's data comes from. */
+const SOURCE_FIELDS = [
+  'sourceType',
+  'sourceDetail',
+  'sourceNamespace',
+  'dataVolumeSourceType',
+  'dataVolumeUrl',
+] as const;
+
+/** The disk form fields that size and place a new DataVolume. */
+const STORAGE_FIELDS = [
+  'size',
+  'storageClass',
+  'accessMode',
+  'volumeMode',
+  'preallocation',
+] as const;
+
+function differs(a: Obj, b: Obj, keys: readonly string[]): boolean {
+  return keys.some(k => (a[k] || undefined) !== (b[k] || undefined));
+}
+
+/** Whether a disk edit changed the disk's source (the volume and DataVolume must be rebuilt). */
+export function diskSourceChanged(before: Obj, after: Obj): boolean {
+  return differs(before, after, SOURCE_FIELDS);
+}
+
+/** Whether a disk edit changed the size or storage settings. */
+export function diskStorageChanged(before: Obj, after: Obj): boolean {
+  return differs(before, after, STORAGE_FIELDS);
+}
+
+/**
+ * A DataVolumeTemplate with the disk form's size and storage settings applied; its source and
+ * every other field are kept.
+ */
+export function withDvtStorage(
+  dvt: Obj,
+  disk: {
+    size?: string;
+    storageClass?: string;
+    accessMode?: string;
+    volumeMode?: string;
+    preallocation?: boolean;
+  }
+): Obj {
+  const storage: Obj = { ...(dvt.spec?.storage || {}) };
+  storage.resources = {
+    ...(storage.resources || {}),
+    requests: { ...(storage.resources?.requests || {}), storage: disk.size || '10Gi' },
+  };
+  if (disk.storageClass && disk.storageClass !== '-') storage.storageClassName = disk.storageClass;
+  else delete storage.storageClassName;
+  if (disk.accessMode) storage.accessModes = [disk.accessMode];
+  if (disk.volumeMode) storage.volumeMode = disk.volumeMode;
+  const spec: Obj = { ...(dvt.spec || {}), storage };
+  if (disk.preallocation) spec.preallocation = true;
+  else delete spec.preallocation;
+  return { ...dvt, spec };
 }

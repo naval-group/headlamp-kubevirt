@@ -45,9 +45,12 @@ import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
+  diskSourceChanged,
+  diskStorageChanged,
   dvtsAfterRemovingVolume,
   isBootOrCloudInitVolume,
   updateDiskDevice,
+  withDvtStorage,
 } from '../../utils/vmDisks';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
@@ -138,6 +141,10 @@ interface AdditionalDisk {
   // For DataVolume import
   dataVolumeSourceType?: 'http' | 'registry' | 'blank' | 'upload';
   dataVolumeUrl?: string;
+  /** The device kind of an existing disk: the form keeps it (a lun stays a lun) */
+  deviceKind?: 'disk' | 'lun' | 'cdrom';
+  /** Editing a VM: the disk's DataVolume already exists, so its source and storage are fixed */
+  existingDataVolume?: boolean;
 }
 
 interface NodeSelectorEntry {
@@ -403,6 +410,16 @@ export default function VMFormFull({
     resource.spec?.template?.spec?.domain?.rebootPolicy || 'Reboot'
   );
 
+  // Editing a VM: the DataVolumeTemplates it had when the form opened (their DataVolumes exist)
+  const initialDvtNames = React.useRef<Set<string> | null>(null);
+  if (initialDvtNames.current === null) {
+    initialDvtNames.current = new Set(
+      (resource.spec?.dataVolumeTemplates || []).map(
+        (d: KubeResourceBuilder) => d.metadata?.name as string
+      )
+    );
+  }
+
   // Parse additional disks from resource (excluding special boot volumes like cloudinitdisk and rootdisk)
   const currentAdditionalDisks: AdditionalDisk[] = React.useMemo(() => {
     const volumes = resource.spec?.template?.spec?.volumes || [];
@@ -428,6 +445,8 @@ export default function VMFormFull({
       let dvtSize: string | undefined;
       let dvtStorageClass: string | undefined;
       let dvtAccessMode: AdditionalDisk['accessMode'];
+      let dvtVolumeMode: AdditionalDisk['volumeMode'];
+      let dvtPreallocation: boolean | undefined;
 
       if (vol.configMap) {
         sourceType = 'configMap';
@@ -452,21 +471,34 @@ export default function VMFormFull({
         // No DataVolumeTemplate: the volume uses an existing DataVolume by name
         sourceType = dvt ? 'dataVolume' : 'dataVolumeExisting';
         sourceDetail = vol.dataVolume.name;
-        if (dvt?.spec?.source) {
-          // This is an imported DataVolume, not a boot source (which uses sourceRef)
-          if (dvt.spec.source.http) {
-            dataVolumeSourceType = 'http';
-            dataVolumeUrl = dvt.spec.source.http.url;
-          } else if (dvt.spec.source.registry) {
-            dataVolumeSourceType = 'registry';
-            dataVolumeUrl = dvt.spec.source.registry.url;
-          } else if (dvt.spec.source.blank) {
-            dataVolumeSourceType = 'blank';
-          }
+        const src = dvt?.spec?.source;
+        if (src?.pvc) {
+          // Read clone and snapshot sources back as the form wrote them
+          sourceType = 'clone';
+          sourceDetail = src.pvc.name;
+          sourceNamespace = src.pvc.namespace;
+        } else if (src?.snapshot) {
+          sourceType = 'snapshot';
+          sourceDetail = src.snapshot.name;
+          sourceNamespace = src.snapshot.namespace;
+        } else if (src?.http) {
+          dataVolumeSourceType = 'http';
+          dataVolumeUrl = src.http.url;
+        } else if (src?.registry) {
+          dataVolumeSourceType = 'registry';
+          dataVolumeUrl = src.registry.url;
+        } else if (src?.blank) {
+          dataVolumeSourceType = 'blank';
+        } else if (src?.upload) {
+          dataVolumeSourceType = 'upload';
+        }
+        if (dvt) {
           // Get storage details from DVT
-          dvtSize = dvt.spec.storage?.resources?.requests?.storage;
-          dvtStorageClass = dvt.spec.storage?.storageClassName;
-          dvtAccessMode = dvt.spec.storage?.accessModes?.[0];
+          dvtSize = dvt.spec?.storage?.resources?.requests?.storage;
+          dvtStorageClass = dvt.spec?.storage?.storageClassName;
+          dvtAccessMode = dvt.spec?.storage?.accessModes?.[0];
+          dvtVolumeMode = dvt.spec?.storage?.volumeMode;
+          dvtPreallocation = dvt.spec?.preallocation;
         }
       } else if (vol.ephemeral) {
         sourceType = 'ephemeral';
@@ -481,8 +513,8 @@ export default function VMFormFull({
         sourceType = 'empty';
       }
 
-      // Determine volumeMode - if serial exists, it's Block mode, otherwise Filesystem
-      const volumeMode = diskDevice?.serial ? 'Block' : 'Filesystem';
+      // volumeMode: from the DataVolumeTemplate, else guessed (a serial means Block)
+      const volumeMode = dvtVolumeMode || (diskDevice?.serial ? 'Block' : 'Filesystem');
       const serial = diskDevice?.serial;
 
       return {
@@ -497,11 +529,16 @@ export default function VMFormFull({
         accessMode: dvtAccessMode || ('ReadWriteOnce' as const),
         size: dvtSize || vol.emptyDisk?.capacity || '10Gi',
         storageClass: dvtStorageClass,
+        preallocation: dvtPreallocation,
         dataVolumeSourceType,
         dataVolumeUrl,
+        deviceKind: diskDevice?.lun ? 'lun' : diskDevice?.cdrom ? 'cdrom' : 'disk',
+        existingDataVolume:
+          editMode && !!vol.dataVolume && !!initialDvtNames.current?.has(vol.dataVolume.name),
       };
     });
-  }, [resource.spec?.template?.spec]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resource.spec?.template?.spec, resource.spec?.dataVolumeTemplates]);
 
   // Parse scheduling configuration - use local state for UI
   const [currentNodeSelectors, setCurrentNodeSelectors] = React.useState<NodeSelectorEntry[]>([]);
@@ -1518,8 +1555,12 @@ export default function VMFormFull({
       // Ephemeral uses the current namespace's PVCs (already fetched in main useEffect)
     }
 
-    // Initialize dataVolumeSourceType to 'http' if not set
-    if (diskFormData.sourceType === 'dataVolume' && !diskFormData.dataVolumeSourceType) {
+    // Initialize dataVolumeSourceType to 'http' for a new import (an existing disk keeps its source)
+    if (
+      diskEditIndex === null &&
+      diskFormData.sourceType === 'dataVolume' &&
+      !diskFormData.dataVolumeSourceType
+    ) {
       setDiskFormData(prev => ({ ...prev, dataVolumeSourceType: 'http' }));
     }
   }, [showDiskForm, diskFormData.sourceType, diskFormData.sourceNamespace, namespace]);
@@ -1543,6 +1584,9 @@ export default function VMFormFull({
     setDiskEditIndex(null);
     setShowDiskForm(true);
   };
+
+  // An existing VM's DataVolume cannot be re-sourced or resized through its template
+  const lockDiskStorage = diskEditIndex !== null && !!diskFormData.existingDataVolume;
 
   const startEditDisk = (index: number) => {
     setDiskFormData({ ...currentAdditionalDisks[index] });
@@ -1568,23 +1612,29 @@ export default function VMFormFull({
       const oldDisk = currentAdditionalDisks[diskEditIndex];
       const oldVolume = volumes.find((v: KubeResourceBuilder) => v.name === oldDisk.name);
       const oldDevice = disks.find((d: KubeResourceBuilder) => d.name === oldDisk.name);
-      const sourceUnchanged =
-        diskFormData.sourceType === oldDisk.sourceType &&
-        diskFormData.sourceDetail === oldDisk.sourceDetail &&
-        diskFormData.sourceNamespace === oldDisk.sourceNamespace;
-
-      // DataVolumeTemplate disks are rebuilt while creating, or when their source changed. An
-      // existing VM's DataVolumes already exist, so an unchanged one is kept as it is.
-      const rebuildDvt = needsDVT && (!editMode || !sourceUnchanged);
-      // Same source: keep the volume (an existing DataVolume/PVC stays the same one)
-      const keepVolume = sourceUnchanged && !!oldVolume && !rebuildDvt;
-      const newVolume = keepVolume
+      // Same source: keep the volume and its DataVolumeTemplate, and apply only the size and
+      // storage changes to them. A new source rebuilds both.
+      const keepVolume = !!oldVolume && !diskSourceChanged(oldDisk, diskFormData);
+      let newVolume: KubeResourceBuilder = keepVolume
         ? { ...oldVolume, name: diskFormData.name }
         : buildVolumeFromDiskFormData(diskFormData);
+      if (keepVolume && newVolume.emptyDisk && diskFormData.size) {
+        newVolume = {
+          ...newVolume,
+          emptyDisk: { ...newVolume.emptyDisk, capacity: diskFormData.size },
+        };
+      }
       const newVolumes = volumes.map((v: KubeResourceBuilder) =>
         v.name === oldDisk.name ? newVolume : v
       );
       let newDataVolumeTemplates = dataVolumeTemplates;
+      const keptDvName = keepVolume ? oldVolume?.dataVolume?.name : undefined;
+      if (keptDvName && !oldDisk.existingDataVolume && diskStorageChanged(oldDisk, diskFormData)) {
+        // A DataVolume not created yet: its template takes the new size and storage settings
+        newDataVolumeTemplates = dataVolumeTemplates.map((d: KubeResourceBuilder) =>
+          d.metadata?.name === keptDvName ? withDvtStorage(d, diskFormData) : d
+        );
+      }
       if (oldVolume && !keepVolume) {
         newDataVolumeTemplates = dvtsAfterRemovingVolume(oldVolume, volumes, dataVolumeTemplates);
         if (needsDVT) {
@@ -3603,6 +3653,15 @@ export default function VMFormFull({
               </Box>
 
               <Grid container spacing={2}>
+                {lockDiskStorage && (
+                  <Grid item xs={12}>
+                    <Alert severity="info">
+                      This disk&apos;s DataVolume already exists, so its source, size and storage
+                      settings cannot be changed here. To grow it, expand its PVC. To use another
+                      source, remove the disk and add a new one.
+                    </Alert>
+                  </Grid>
+                )}
                 <Grid item xs={6}>
                   <Typography
                     variant="caption"
@@ -3629,6 +3688,7 @@ export default function VMFormFull({
                   </Typography>
                   <FormControl fullWidth size="small">
                     <Select
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceType}
                       onChange={e =>
                         setDiskFormData({
@@ -3667,6 +3727,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -3689,6 +3750,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={pvcs}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3712,6 +3774,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={volumeSnapshots}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceDetail || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3732,6 +3795,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3750,6 +3814,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -3779,6 +3844,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={namespaces}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceNamespace || namespace}
                         onChange={(_, newValue) => {
                           const ns = newValue || namespace;
@@ -3806,6 +3872,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={cloneSourcePvcs[diskFormData.sourceNamespace || namespace] || []}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceDetail || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3826,6 +3893,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3844,6 +3912,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -3872,6 +3941,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={dataVolumes}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3896,6 +3966,7 @@ export default function VMFormFull({
                       <Select
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.dataVolumeSourceType || 'http'}
                         onChange={e =>
                           setDiskFormData({
@@ -3927,6 +3998,7 @@ export default function VMFormFull({
                         <TextField
                           fullWidth
                           size="small"
+                          disabled={lockDiskStorage}
                           value={diskFormData.dataVolumeUrl || ''}
                           onChange={e =>
                             setDiskFormData({ ...diskFormData, dataVolumeUrl: e.target.value })
@@ -3949,6 +4021,7 @@ export default function VMFormFull({
                         <TextField
                           fullWidth
                           size="small"
+                          disabled={lockDiskStorage}
                           value={diskFormData.dataVolumeUrl || ''}
                           onChange={e =>
                             setDiskFormData({ ...diskFormData, dataVolumeUrl: e.target.value })
@@ -3978,6 +4051,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3996,6 +4070,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -4024,6 +4099,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={pvcs}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -4045,6 +4121,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -4081,6 +4158,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -4104,6 +4182,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -4122,6 +4201,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -4155,7 +4235,10 @@ export default function VMFormFull({
                         })
                       }
                     >
-                      <MenuItem value="virtio">VirtIO</MenuItem>
+                      {/* A CD-ROM cannot use the virtio bus */}
+                      {diskFormData.deviceKind !== 'cdrom' && (
+                        <MenuItem value="virtio">VirtIO</MenuItem>
+                      )}
                       <MenuItem value="sata">SATA</MenuItem>
                       <MenuItem value="scsi">SCSI</MenuItem>
                     </Select>
@@ -4177,6 +4260,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={storageClasses}
+                        disabled={lockDiskStorage}
                         value={diskFormData.storageClass || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, storageClass: newValue || undefined })
@@ -4201,6 +4285,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.accessMode || 'ReadWriteOnce'}
                           onChange={e =>
                             setDiskFormData({
@@ -4229,6 +4314,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.volumeMode || 'Block'}
                           onChange={e =>
                             setDiskFormData({
@@ -4247,6 +4333,7 @@ export default function VMFormFull({
                       <FormControlLabel
                         control={
                           <Checkbox
+                            disabled={lockDiskStorage}
                             checked={diskFormData.preallocation || false}
                             onChange={e =>
                               setDiskFormData({ ...diskFormData, preallocation: e.target.checked })

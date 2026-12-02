@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { dvtsAfterRemovingVolume, isBootOrCloudInitVolume, updateDiskDevice } from './vmDisks';
+import {
+  diskSourceChanged,
+  diskStorageChanged,
+  dvtsAfterRemovingVolume,
+  isBootOrCloudInitVolume,
+  updateDiskDevice,
+  withDvtStorage,
+} from './vmDisks';
 
 describe('isBootOrCloudInitVolume', () => {
   const dvts = [
@@ -14,6 +21,11 @@ describe('isBootOrCloudInitVolume', () => {
     expect(isBootOrCloudInitVolume({ name: 'os', dataVolume: { name: 'vm-a-root' } }, dvts)).toBe(
       true
     );
+  });
+  it('keeps OS disks named like <vm>-root out of the list', () => {
+    for (const name of ['root', 'fw1-root', 'vm_rootdisk', 'boot', 'vm-a-bootdisk']) {
+      expect(isBootOrCloudInitVolume({ name, persistentVolumeClaim: {} })).toBe(true);
+    }
   });
   it('lists other disks even when their name contains root or boot', () => {
     expect(isBootOrCloudInitVolume({ name: 'bootstrap-data', persistentVolumeClaim: {} })).toBe(
@@ -66,5 +78,47 @@ describe('dvtsAfterRemovingVolume', () => {
     const b = { name: 'b', dataVolume: { name: 'vm-a-data' } };
     expect(dvtsAfterRemovingVolume(a, [a, b], dvts)).toBe(dvts);
     expect(dvtsAfterRemovingVolume({ name: 'p', persistentVolumeClaim: {} }, [], dvts)).toBe(dvts);
+  });
+});
+
+describe('diskSourceChanged / diskStorageChanged', () => {
+  const disk = {
+    name: 'd',
+    sourceType: 'clone',
+    sourceDetail: 'golden',
+    bus: 'virtio',
+    size: '10Gi',
+  };
+  it('ignores device-only changes', () => {
+    expect(diskSourceChanged(disk, { ...disk, bus: 'sata', name: 'e' })).toBe(false);
+    expect(diskStorageChanged(disk, { ...disk, bus: 'sata' })).toBe(false);
+  });
+  it('sees source and storage changes, treating empty and missing as the same', () => {
+    expect(diskSourceChanged(disk, { ...disk, sourceDetail: 'other' })).toBe(true);
+    expect(diskSourceChanged(disk, { ...disk, dataVolumeUrl: '' })).toBe(false);
+    expect(diskStorageChanged(disk, { ...disk, size: '50Gi' })).toBe(true);
+  });
+});
+
+describe('withDvtStorage', () => {
+  it('changes only the storage settings and keeps the source', () => {
+    const dvt = {
+      metadata: { name: 'vm-d' },
+      spec: {
+        source: { pvc: { name: 'golden', namespace: 'img' } },
+        storage: { resources: { requests: { storage: '10Gi' } }, volumeMode: 'Block' },
+      },
+    };
+    expect(withDvtStorage(dvt, { size: '50Gi', accessMode: 'ReadWriteMany' })).toEqual({
+      metadata: { name: 'vm-d' },
+      spec: {
+        source: { pvc: { name: 'golden', namespace: 'img' } },
+        storage: {
+          resources: { requests: { storage: '50Gi' } },
+          volumeMode: 'Block',
+          accessModes: ['ReadWriteMany'],
+        },
+      },
+    });
   });
 });

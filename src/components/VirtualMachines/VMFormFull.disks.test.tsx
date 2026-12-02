@@ -56,7 +56,7 @@ const vmWithDisks = (): Resource => ({
   },
 });
 
-function renderForm(initial: Resource) {
+function renderForm(initial: Resource, editMode = true) {
   const latest = { current: initial };
   function Harness() {
     const [resource, setResource] = useState(initial);
@@ -67,7 +67,7 @@ function renderForm(initial: Resource) {
           latest.current = r;
           setResource(r);
         }}
-        editMode
+        editMode={editMode}
       />
     );
   }
@@ -117,5 +117,60 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
       'bootstrap-data',
     ]);
     expect(spec.dataVolumeTemplates).toBeUndefined();
+  });
+
+  it('keeps the VM own OS disk (<vm>-root) out of the list, so it cannot be removed', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'vm-a-root',
+      persistentVolumeClaim: { claimName: 'r' },
+    });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'vm-a-root', disk: { bus: 'virtio' } });
+    renderForm(vm);
+    expect(screen.queryByText('vm-a-root')).not.toBeInTheDocument();
+  });
+
+  it('an existing DataVolume disk shows that its source and size cannot be changed', () => {
+    renderForm(vmWithDisks());
+    fireEvent.click(rowButtons('scratch')[0]); // pencil
+    expect(screen.getByText(/DataVolume already exists/)).toBeInTheDocument();
+  });
+
+  it('changing the size of an empty disk is saved', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({ name: 'tmp', emptyDisk: { capacity: '10Gi' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'tmp', disk: { bus: 'virtio' } });
+    const latest = renderForm(vm);
+    fireEvent.click(rowButtons('tmp')[0]); // pencil
+    fireEvent.change(screen.getByDisplayValue('10'), { target: { value: '50' } });
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(
+      latest.current.spec.template.spec.volumes.find((v: Resource) => v.name === 'tmp')
+    ).toEqual({ name: 'tmp', emptyDisk: { capacity: '50Gi' } });
+  });
+
+  it('creating a VM: editing a cloned disk keeps its clone source and volume mode', () => {
+    const cloneDvt = {
+      metadata: { name: 'vm-a-copy' },
+      spec: {
+        source: { pvc: { name: 'golden', namespace: 'images' } },
+        storage: {
+          resources: { requests: { storage: '20Gi' } },
+          accessModes: ['ReadWriteOnce'],
+          volumeMode: 'Block',
+        },
+      },
+    };
+    const vm = vmWithDisks();
+    vm.spec.dataVolumeTemplates = [cloneDvt];
+    vm.spec.template.spec.volumes = [{ name: 'copy', dataVolume: { name: 'vm-a-copy' } }];
+    vm.spec.template.spec.domain.devices.disks = [{ name: 'copy', disk: { bus: 'virtio' } }];
+    const latest = renderForm(vm, false);
+    fireEvent.click(rowButtons('copy')[0]); // pencil
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(latest.current.spec.dataVolumeTemplates).toEqual([cloneDvt]);
+    expect(latest.current.spec.template.spec.volumes).toEqual([
+      { name: 'copy', dataVolume: { name: 'vm-a-copy' } },
+    ]);
   });
 });
