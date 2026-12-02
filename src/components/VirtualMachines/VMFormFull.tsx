@@ -44,7 +44,7 @@ import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
-import { withBootDvt } from '../../utils/vmBootDvt';
+import { withBootDvt, withoutBootSource } from '../../utils/vmBootDvt';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -1269,16 +1269,8 @@ export default function VMFormFull({
   };
 
   const clearBootSource = () => {
-    const dvts = (resource.spec?.dataVolumeTemplates || []).filter(
-      (d: KubeResourceBuilder) => !d.metadata?.name?.endsWith('-boot-volume')
-    );
-    onChange({
-      ...resource,
-      spec: {
-        ...resource.spec,
-        dataVolumeTemplates: dvts.length > 0 ? dvts : undefined,
-      },
-    });
+    // Also removes the boot volume and disk, which would otherwise wait for a DataVolume forever
+    onChange({ ...resource, spec: withoutBootSource(resource.spec) });
   };
 
   // Resource Mode handlers
