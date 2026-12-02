@@ -145,6 +145,8 @@ interface AdditionalDisk {
   deviceKind?: 'disk' | 'lun' | 'cdrom';
   /** The DataVolume the disk's volume uses, if any */
   dataVolumeName?: string;
+  /** Its template's source is one the form cannot edit (DataSource, s3, gcs, imageio, vddk...) */
+  unknownSource?: boolean;
 }
 
 interface NodeSelectorEntry {
@@ -441,6 +443,7 @@ export default function VMFormFull({
       let dvtAccessMode: AdditionalDisk['accessMode'];
       let dvtVolumeMode: AdditionalDisk['volumeMode'];
       let dvtPreallocation: boolean | undefined;
+      let unknownSource = false;
 
       if (vol.configMap) {
         sourceType = 'configMap';
@@ -485,6 +488,8 @@ export default function VMFormFull({
           dataVolumeSourceType = 'blank';
         } else if (src?.upload) {
           dataVolumeSourceType = 'upload';
+        } else if (dvt) {
+          unknownSource = true;
         }
         if (dvt) {
           // Get storage details from DVT
@@ -530,6 +535,7 @@ export default function VMFormFull({
         dataVolumeUrl,
         deviceKind: diskDevice?.lun ? 'lun' : diskDevice?.cdrom ? 'cdrom' : 'disk',
         dataVolumeName: vol.dataVolume?.name,
+        unknownSource,
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1570,16 +1576,33 @@ export default function VMFormFull({
     }
   }, [showDiskForm, diskFormData.sourceType, diskFormData.sourceNamespace, namespace]);
 
-  const startAddDisk = () => {
-    // First unused disk-<n> (a removed disk can leave a gap; any volume name counts)
-    const usedNames = new Set(
-      (resource.spec?.template?.spec?.volumes || []).map((v: KubeResourceBuilder) => v.name)
+  /**
+   * Whether a disk name is in use: as a volume name, or as the DataVolume name a new template
+   * for it would get ("<vm>-<name>"; a renamed disk keeps its old DataVolume name). The disk
+   * being edited (`ownVolume`) does not count.
+   */
+  const diskNameTaken = (diskName: string, ownVolume?: KubeResourceBuilder) => {
+    const vols: KubeResourceBuilder[] = resource.spec?.template?.spec?.volumes || [];
+    const vmN = resource.metadata?.name || '';
+    const dvName = vmN ? `${vmN}-${diskName}` : diskName;
+    const ownDv = ownVolume?.dataVolume?.name;
+    return (
+      vols.some(v => v !== ownVolume && v.name === diskName) ||
+      (dvName !== ownDv &&
+        (vols.some(v => v.dataVolume?.name === dvName) ||
+          (resource.spec?.dataVolumeTemplates || []).some(
+            (d: KubeResourceBuilder) => d.metadata?.name === dvName
+          )))
     );
+  };
+
+  const startAddDisk = () => {
+    // First unused disk-<n> (a removed or renamed disk can leave a gap)
     let diskNumber =
       currentAdditionalDisks.filter(
         d => !['configMap', 'secret', 'serviceAccount'].includes(d.sourceType)
       ).length + 1;
-    while (usedNames.has(`disk-${diskNumber}`)) diskNumber++;
+    while (diskNameTaken(`disk-${diskNumber}`)) diskNumber++;
     setDiskFormData({
       name: `disk-${diskNumber}`,
       sourceType: 'empty',
@@ -1606,10 +1629,9 @@ export default function VMFormFull({
     if (!dvListed || !pvcListed) return true;
     return dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName);
   };
+  const editedDisk = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex] : undefined;
   const lockDiskStorage =
-    diskEditIndex !== null &&
-    !!currentAdditionalDisks[diskEditIndex] &&
-    diskHasExistingDataVolume(currentAdditionalDisks[diskEditIndex]);
+    !!editedDisk && (diskHasExistingDataVolume(editedDisk) || !!editedDisk.unknownSource);
 
   const startEditDisk = (index: number) => {
     setDiskFormData({ ...currentAdditionalDisks[index] });
@@ -1622,14 +1644,12 @@ export default function VMFormFull({
       enqueueSnackbar('Disk name is required', { variant: 'error' });
       return;
     }
-    // Another volume with this name (KubeVirt rejects duplicates)
+    // Another volume or DataVolume with this name (KubeVirt rejects duplicates)
     const editedName = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex]?.name : null;
-    if (
-      diskFormData.name !== editedName &&
-      (resource.spec?.template?.spec?.volumes || []).some(
-        (v: KubeResourceBuilder) => v.name === diskFormData.name
-      )
-    ) {
+    const editedVolume = (resource.spec?.template?.spec?.volumes || []).find(
+      (v: KubeResourceBuilder) => editedName !== null && v.name === editedName
+    );
+    if (diskFormData.name !== editedName && diskNameTaken(diskFormData.name, editedVolume)) {
       enqueueSnackbar(`A disk named "${diskFormData.name}" already exists`, { variant: 'error' });
       return;
     }
@@ -1694,29 +1714,35 @@ export default function VMFormFull({
           device,
         ];
       } else {
-        const serialChanged =
-          diskFormData.volumeMode !== oldDisk.volumeMode || diskFormData.serial !== oldDisk.serial;
+        // The serial changes only when the user edits it (not with the storage volume mode)
+        const serialChanged = (diskFormData.serial || '') !== (oldDisk.serial || '');
         const device = updateDiskDevice(oldDevice, {
           name: diskFormData.name,
           // Only a changed bus is written: an unset bus keeps KubeVirt's default for the kind
           bus: diskFormData.bus !== oldDisk.bus ? diskFormData.bus : undefined,
-          serial: serialChanged
-            ? diskFormData.volumeMode === 'Block'
-              ? diskFormData.serial || null
-              : null
-            : undefined,
+          serial: serialChanged ? diskFormData.serial || null : undefined,
           bootOrder:
             diskFormData.bootOrder !== oldDisk.bootOrder
               ? diskFormData.bootOrder ?? null
               : undefined,
         });
-        // Keep the disk's position: without bootOrder, disk order decides the boot order
-        newDisks = oldDevice
-          ? disks.map((d: KubeResourceBuilder) => (d === oldDevice ? device : d))
-          : [...disks, device];
-        newFilesystems = existingFilesystems.filter(
-          (f: KubeResourceBuilder) => f.name !== oldDisk.name
+        const oldFilesystem = existingFilesystems.find(
+          (fs: KubeResourceBuilder) => fs.name === oldDisk.name
         );
+        if (!oldDevice && oldFilesystem) {
+          // Shared with the guest as a filesystem (virtiofs): it stays one, renamed if needed
+          newFilesystems = existingFilesystems.map((fs: KubeResourceBuilder) =>
+            fs === oldFilesystem ? { ...fs, name: diskFormData.name } : fs
+          );
+        } else {
+          // Keep the disk's position: without bootOrder, disk order decides the boot order
+          newDisks = oldDevice
+            ? disks.map((d: KubeResourceBuilder) => (d === oldDevice ? device : d))
+            : [...disks, device];
+          newFilesystems = existingFilesystems.filter(
+            (fs: KubeResourceBuilder) => fs.name !== oldDisk.name
+          );
+        }
       }
 
       onChange({
@@ -3699,7 +3725,9 @@ export default function VMFormFull({
                 {lockDiskStorage && (
                   <Grid item xs={12}>
                     <Alert severity="info">
-                      {dvListed && pvcListed
+                      {editedDisk?.unknownSource && !diskHasExistingDataVolume(editedDisk)
+                        ? "The form cannot edit this disk's DataVolume source"
+                        : dvListed && pvcListed
                         ? "This disk's DataVolume already exists"
                         : "Could not check whether this disk's DataVolume exists"}
                       , so its source, size and storage settings cannot be changed here. To grow it,

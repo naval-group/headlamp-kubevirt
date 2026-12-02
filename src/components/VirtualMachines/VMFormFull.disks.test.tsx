@@ -259,4 +259,75 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
     expect(screen.getByDisplayValue('disk-6')).toBeInTheDocument();
   });
+
+  it('a new disk does not get a name whose DataVolume is used by a renamed disk', () => {
+    const vm = vmWithDisks();
+    // "logs" was renamed from disk-5 and still uses the DataVolume vm-a-disk-5
+    vm.spec.dataVolumeTemplates.push({
+      metadata: { name: 'vm-a-disk-5' },
+      spec: { source: { blank: {} } },
+    });
+    vm.spec.template.spec.volumes.push({ name: 'logs', dataVolume: { name: 'vm-a-disk-5' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'logs', disk: { bus: 'virtio' } });
+    renderForm(vm, false);
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    expect(screen.getByDisplayValue('disk-6')).toBeInTheDocument();
+  });
+
+  it('a filesystem (virtiofs) volume stays a filesystem when edited', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'shared',
+      persistentVolumeClaim: { claimName: 's' },
+    });
+    vm.spec.template.spec.domain.devices.filesystems = [{ name: 'shared', virtiofs: {} }];
+    const latest = renderForm(vm);
+    fireEvent.click(rowButtons('shared')[0]); // pencil
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    const devices = latest.current.spec.template.spec.domain.devices;
+    expect(devices.filesystems).toEqual([{ name: 'shared', virtiofs: {} }]);
+    expect(devices.disks.map((d: Resource) => d.name)).not.toContain('shared');
+  });
+
+  it('a disk cloned from a DataSource is listed but its source is locked', () => {
+    const vm = vmWithDisks();
+    vm.spec.dataVolumeTemplates.push({
+      metadata: { name: 'vm-a-boot-volume' },
+      spec: { sourceRef: { kind: 'DataSource', name: 'fedora' } },
+    });
+    vm.spec.dataVolumeTemplates.push({
+      metadata: { name: 'vm-a-drivers' },
+      spec: { sourceRef: { kind: 'DataSource', name: 'virtio-win' } },
+    });
+    vm.spec.template.spec.volumes.push({ name: 'drivers', dataVolume: { name: 'vm-a-drivers' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'drivers', cdrom: { bus: 'sata' } });
+    renderForm(vm, false);
+    fireEvent.click(rowButtons('drivers')[0]); // pencil
+    expect(screen.getByText(/cannot edit this disk's DataVolume source/)).toBeInTheDocument();
+  });
+
+  it('changing the storage volume mode keeps the disk serial', () => {
+    const vm = vmWithDisks();
+    vm.spec.dataVolumeTemplates = [
+      {
+        metadata: { name: 'vm-a-data' },
+        spec: { source: { blank: {} }, storage: { volumeMode: 'Block' } },
+      },
+    ];
+    vm.spec.template.spec.volumes = [{ name: 'data', dataVolume: { name: 'vm-a-data' } }];
+    vm.spec.template.spec.domain.devices.disks = [
+      { name: 'data', disk: { bus: 'virtio' }, serial: 'DATA01' },
+    ];
+    const latest = renderForm(vm, false);
+    fireEvent.click(rowButtons('data')[0]); // pencil
+    const modeSelect = screen
+      .getAllByText('Block')
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(modeSelect);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('Filesystem'));
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(latest.current.spec.template.spec.domain.devices.disks[0].serial).toBe('DATA01');
+    expect(latest.current.spec.dataVolumeTemplates[0].spec.storage.volumeMode).toBe('Filesystem');
+  });
 });
