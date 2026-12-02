@@ -182,3 +182,13 @@ describe('interface names', () => {
     ]);
   });
 });
+
+describe('empty interface name', () => {
+  it('is read as empty, so the field can be cleared and retyped', () => {
+    const spec = {
+      domain: { devices: { interfaces: [{ name: '', masquerade: {} }] } },
+      networks: [{ name: '', pod: {} }],
+    };
+    expect(readInterfaces(spec)[0].name).toBe('');
+  });
+});

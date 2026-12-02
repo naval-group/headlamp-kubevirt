@@ -76,13 +76,14 @@ export function readInterfaces(templateSpec: Obj | undefined): NetworkInterface[
   const interfaces: Obj[] = templateSpec?.domain?.devices?.interfaces || [];
   const networks: Obj[] = templateSpec?.networks || [];
   const taken = new Set<number>();
-  return interfaces.map((iface, idx) => {
+  return interfaces.map(iface => {
     const netIdx = networks.findIndex((n, i) => !taken.has(i) && n?.name === iface?.name);
     if (netIdx !== -1) taken.add(netIdx);
     const network = netIdx !== -1 ? networks[netIdx] : undefined;
     const { binding, label } = detectBinding(iface);
     return {
-      name: iface?.name || `net-${idx}`,
+      // The real name, even when empty (the form flags it), so the field can be cleared
+      name: iface?.name ?? '',
       type: network?.pod ? 'pod' : 'nad',
       binding,
       bindingLabel: label,

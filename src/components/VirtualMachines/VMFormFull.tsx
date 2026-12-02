@@ -3185,8 +3185,14 @@ export default function VMFormFull({
                     value={iface.name}
                     onChange={e => updateNetworkInterface(index, { name: e.target.value })}
                     size="small"
-                    error={duplicateNames.has(iface.name)}
-                    helperText={duplicateNames.has(iface.name) ? 'Name already used' : undefined}
+                    error={!iface.name || duplicateNames.has(iface.name)}
+                    helperText={
+                      !iface.name
+                        ? 'Name is required'
+                        : duplicateNames.has(iface.name)
+                        ? 'Name already used'
+                        : undefined
+                    }
                   />
                 </Grid>
                 <Grid item xs={3}>
