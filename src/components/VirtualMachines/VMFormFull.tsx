@@ -359,9 +359,10 @@ export default function VMFormFull({
   // Custom CPU/Memory
   // Simple mode shows the total vCPUs (cores x sockets x threads), which is what the VM gets
   const vmCpu = resource.spec?.template?.spec?.domain?.cpu;
-  const customCpu = vmCpu?.cores
-    ? String((vmCpu.cores || 1) * (vmCpu.sockets || 1) * (vmCpu.threads || 1))
-    : '2';
+  const customCpu =
+    vmCpu?.cores || vmCpu?.sockets || vmCpu?.threads
+      ? String((vmCpu.cores || 1) * (vmCpu.sockets || 1) * (vmCpu.threads || 1))
+      : '2';
   const customMemoryValue =
     resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
   const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
@@ -5779,7 +5780,12 @@ export default function VMFormFull({
             <Box sx={{ mb: 2 }}>
               <FormControlLabel
                 control={
-                  <Checkbox checked={enableSmm} onChange={e => handleSmmChange(e.target.checked)} />
+                  <Checkbox
+                    checked={enableSmm || firmwareType === 'uefi-secure'}
+                    // Secure Boot needs SMM: it cannot be turned off while Secure Boot is on
+                    disabled={firmwareType === 'uefi-secure'}
+                    onChange={e => handleSmmChange(e.target.checked)}
+                  />
                 }
                 label="System Management Mode (SMM)"
               />

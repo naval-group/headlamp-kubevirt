@@ -72,7 +72,7 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
 
   it('simple mode shows the total vCPUs and setting it removes sockets and threads', () => {
     const start = vm();
-    start.spec.template.spec.domain.cpu = { cores: 1, sockets: 4, threads: 2, model: 'host-model' };
+    start.spec.template.spec.domain.cpu = { sockets: 4, threads: 2, model: 'host-model' };
     const latest = { current: start };
     function Harness() {
       const [resource, setResource] = useState(start);
@@ -113,6 +113,10 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
     }
     render(<Harness />);
     expect(screen.getByText('UEFI with Secure Boot')).toBeInTheDocument();
+    // Secure Boot needs SMM, so SMM cannot be turned off
+    const smm = screen.getByLabelText('System Management Mode (SMM)');
+    expect(smm).toBeChecked();
+    expect(smm).toBeDisabled();
   });
 
   it('choosing UEFI with Secure Boot also enables SMM and keeps other features', () => {
