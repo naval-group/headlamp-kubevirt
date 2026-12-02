@@ -360,4 +360,24 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
     expect(latest.current).toBe(before);
   });
+
+  it('a new disk does not reuse the name of a DataVolume left in the namespace', async () => {
+    const vm = vmWithDisks();
+    // vm-a-scratch exists in the namespace (see the ApiProxy mock); its disk was removed
+    vm.spec.dataVolumeTemplates = [];
+    vm.spec.template.spec.volumes = vm.spec.template.spec.volumes.filter(
+      (v: Resource) => v.name !== 'scratch'
+    );
+    vm.spec.template.spec.domain.devices.disks = vm.spec.template.spec.domain.devices.disks.filter(
+      (d: Resource) => d.name !== 'scratch'
+    );
+    const latest = renderForm(vm);
+    await listsLoaded();
+    const before = latest.current;
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    fireEvent.change(screen.getByDisplayValue(/^disk-/), { target: { value: 'scratch' } });
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    // Refused: nothing was written
+    expect(latest.current).toBe(before);
+  });
 });

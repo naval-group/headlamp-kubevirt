@@ -1586,8 +1586,8 @@ export default function VMFormFull({
 
   /**
    * Whether a disk name is in use: as a volume name, or as the DataVolume name a new template
-   * for it would get ("<vm>-<name>"; a renamed disk keeps its old DataVolume name). The disk
-   * being edited (`ownVolume`) does not count.
+   * for it would get ("<vm>-<name>"; a renamed disk keeps its old DataVolume name), in the VM or
+   * in the namespace. The disk being edited (`ownVolume`) does not count.
    */
   const diskNameTaken = (diskName: string, ownVolume?: KubeResourceBuilder) => {
     const vols: KubeResourceBuilder[] = resource.spec?.template?.spec?.volumes || [];
@@ -1600,7 +1600,11 @@ export default function VMFormFull({
         (vols.some(v => v.dataVolume?.name === dvName) ||
           (resource.spec?.dataVolumeTemplates || []).some(
             (d: KubeResourceBuilder) => d.metadata?.name === dvName
-          )))
+          ) ||
+          // A DataVolume or PVC left in the namespace (e.g. by a removed disk): a template with
+          // its name would attach the old data instead of creating a new disk
+          dataVolumes.includes(dvName) ||
+          pvcs.includes(dvName)))
     );
   };
 

@@ -23,7 +23,16 @@ describe('isBootOrCloudInitVolume', () => {
     );
   });
   it('keeps OS disks named like <vm>-root out of the list', () => {
-    for (const name of ['root', 'fw1-root', 'vm_rootdisk', 'boot', 'vm-a-bootdisk']) {
+    for (const name of [
+      'root',
+      'fw1-root',
+      'vm_rootdisk',
+      'boot',
+      'vm-a-bootdisk',
+      'root-disk',
+      'rootfs',
+      'os-root-vol',
+    ]) {
       expect(isBootOrCloudInitVolume({ name, persistentVolumeClaim: {} })).toBe(true);
     }
   });
@@ -31,7 +40,7 @@ describe('isBootOrCloudInitVolume', () => {
     expect(isBootOrCloudInitVolume({ name: 'bootstrap-data', persistentVolumeClaim: {} })).toBe(
       false
     );
-    expect(isBootOrCloudInitVolume({ name: 'rootfs-backup', emptyDisk: {} })).toBe(false);
+    expect(isBootOrCloudInitVolume({ name: 'rooted-data', emptyDisk: {} })).toBe(false);
     // A second disk cloned from a DataSource is not the boot disk
     const twoSourceRefs = [
       dvts[0],

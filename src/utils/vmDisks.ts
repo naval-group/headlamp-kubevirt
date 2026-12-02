@@ -13,8 +13,12 @@ export function isBootDvt(dvt: Obj | undefined): boolean {
   return !!(dvt?.spec?.sourceRef || dvt?.metadata?.name?.endsWith('-boot-volume'));
 }
 
-/** OS disk names: "root", "rootdisk", "boot", "bootdisk", alone or after a "-"/"_" prefix. */
-const OS_DISK_NAME = /(^|[-_])(root|rootdisk|boot|bootdisk)$/;
+/**
+ * OS disk names: a "root", "rootdisk", "rootfs", "boot" or "bootdisk" word anywhere in the name,
+ * between "-", "_" or "." (e.g. "vm-root", "root-disk", "os-rootfs-vol"). Names in which these are
+ * only part of a word, like "bootstrap-data", are not OS disks.
+ */
+const OS_DISK_NAME = /(^|[-_.])(root|rootdisk|rootfs|boot|bootdisk)([-_.]|$)/;
 
 /**
  * Whether a volume is shown in the boot or cloud-init sections instead of the additional-disk
