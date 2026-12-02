@@ -105,4 +105,43 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
     rerender(<VMFormFull resource={reloaded} onChange={() => {}} editMode />);
     expect(modeChecked('cloudInit')).toBe(true);
   });
+
+  it('reads the mode again when a template is loaded into the form (no resourceVersion)', () => {
+    const { rerender } = render(
+      <VMFormFull
+        resource={vmWithConfigDrive({ userData: '#cloud-config\n' })}
+        onChange={() => {}}
+      />
+    );
+    expect(modeChecked('cloudInit')).toBe(true);
+    const template = vmWithConfigDrive({ userData: '{"ignition":{"version":"3.3.0"}}' });
+    rerender(<VMFormFull resource={template} onChange={() => {}} />);
+    expect(modeChecked('ignition')).toBe(true);
+  });
+
+  it('switching the mode of a ConfigDrive keeps its data (e.g. a Secret)', () => {
+    const latest: { current: Record<string, unknown> | null } = { current: null };
+    function Tracked() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const [resource, setResource] = useState<any>(
+        vmWithConfigDrive({ secretRef: { name: 'win-unattend' } })
+      );
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Tracked />);
+    expect(modeChecked('ignition')).toBe(true);
+    fireEvent.click(document.querySelector('input[type="radio"][value="cloudInit"]') as Element);
+    expect(modeChecked('cloudInit')).toBe(true);
+    // No change was written: the volume still uses the Secret
+    expect(latest.current).toBeNull();
+  });
 });

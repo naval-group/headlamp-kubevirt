@@ -12,10 +12,25 @@ export type UserDataKey = 'cloudInitNoCloud' | 'cloudInitConfigDrive';
 
 export const DEFAULT_USER_DATA_VOLUME = 'cloudinitdisk';
 
-/** Whether ConfigDrive user data is an Ignition config (JSON with an "ignition" key). */
+/** Decode base64 text, or undefined if it is not valid base64. */
+function decodeBase64(text: string): string | undefined {
+  try {
+    return atob(text.trim());
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether ConfigDrive user data (inline or base64) is an Ignition config (JSON with "ignition"). */
 export function isIgnitionData(source: Obj | undefined): boolean {
-  if (source?.userData === undefined) return false;
-  const text = String(source.userData).trim();
+  const raw =
+    source?.userData !== undefined
+      ? String(source.userData)
+      : source?.userDataBase64 !== undefined
+      ? decodeBase64(String(source.userDataBase64))
+      : undefined;
+  if (raw === undefined) return false;
+  const text = raw.trim();
   if (!text.startsWith('{')) return false;
   try {
     return !!JSON.parse(text)?.ignition;
@@ -47,8 +62,10 @@ export function findUserDataVolume(volumes: Obj[] | undefined): UserDataVolume |
   const mode =
     key === 'cloudInitConfigDrive' &&
     (isIgnitionData(volume.cloudInitConfigDrive) ||
-      // A ConfigDrive with only base64/secret data cannot be inspected: keep the old reading
+      // User data in a Secret cannot be inspected: without network data, keep the old reading
+      // (the Mode radio switches the editor without changing the data)
       (volume.cloudInitConfigDrive.userData === undefined &&
+        volume.cloudInitConfigDrive.userDataBase64 === undefined &&
         !hasNetworkData(volume.cloudInitConfigDrive)))
       ? 'ignition'
       : 'cloudInit';

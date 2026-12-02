@@ -708,14 +708,23 @@ export default function VMFormFull({
   const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
     userDataVolume?.mode ?? 'cloudInit'
   );
-  // Read it again when another copy of the VM is loaded (e.g. the dialog reopened after a save);
-  // the form's own edits do not change resourceVersion
-  const loadedVersion = `${resource.metadata?.uid}/${resource.metadata?.resourceVersion}`;
-  const [modeReadFor, setModeReadFor] = useState(loadedVersion);
-  if (modeReadFor !== loadedVersion) {
-    setModeReadFor(loadedVersion);
-    setChosenUserDataMode(userDataVolume?.mode ?? 'cloudInit');
+  // Read it again when the user-data volume is replaced from outside the form (the dialog
+  // reopened after a save, a template loaded by the wizard, the YAML editor), but not after the
+  // form's own edits, whose volume objects are remembered here
+  const ownUserDataVolumes = React.useRef(new WeakSet<object>());
+  const [modeReadFor, setModeReadFor] = useState<object | undefined>(userDataVolume?.volume);
+  if (userDataVolume?.volume !== modeReadFor) {
+    setModeReadFor(userDataVolume?.volume);
+    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
+      setChosenUserDataMode(userDataVolume.mode);
+    }
   }
+  /** Volumes with the user-data volume replaced by the form (remembered as the form's own). */
+  const ownUserData = (volumes: KubeResourceBuilder[]) => {
+    const found = findUserDataVolume(volumes);
+    if (found) ownUserDataVolumes.current.add(found.volume);
+    return volumes;
+  };
   // Ignition is only ever on a ConfigDrive
   const userDataMode =
     userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
@@ -2356,6 +2365,8 @@ export default function VMFormFull({
     setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const current = findUserDataVolume(volumes);
+    // A ConfigDrive can carry either: only the editor changes, its data (e.g. a Secret) is kept
+    if (current?.key === 'cloudInitConfigDrive') return;
     // Keep the volume's name (its disk refers to it) and position; replace only its source
     const volumeName = current?.volume.name || DEFAULT_USER_DATA_VOLUME;
     const newVolume =
@@ -2365,9 +2376,11 @@ export default function VMFormFull({
             name: volumeName,
             cloudInitConfigDrive: { userData: '{"ignition": {"version": "3.3.0"}}' },
           };
-    const newVolumes = current
-      ? volumes.map((v: KubeResourceBuilder, i: number) => (i === current.index ? newVolume : v))
-      : [...volumes, newVolume];
+    const newVolumes = ownUserData(
+      current
+        ? volumes.map((v: KubeResourceBuilder, i: number) => (i === current.index ? newVolume : v))
+        : [...volumes, newVolume]
+    );
 
     // Also ensure the user-data volume has a disk
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
@@ -2399,26 +2412,32 @@ export default function VMFormFull({
   // The handlers below edit the VM's own user-data volume (name, position and other fields kept)
   const handleCloudInitUserDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
     updateTemplateSpec({
-      volumes: withUserData(resource.spec?.template?.spec?.volumes, source =>
-        setDataField(source, 'userData', type, data)
+      volumes: ownUserData(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'userData', type, data)
+        )
       ),
     });
   };
 
   const handleCloudInitNetworkDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
     updateTemplateSpec({
-      volumes: withUserData(resource.spec?.template?.spec?.volumes, source =>
-        setDataField(source, 'networkData', type, data)
+      volumes: ownUserData(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'networkData', type, data)
+        )
       ),
     });
   };
 
   const handleIgnitionDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
     updateTemplateSpec({
-      volumes: withUserData(
-        resource.spec?.template?.spec?.volumes,
-        source => setDataField(source, 'userData', type, data),
-        'cloudInitConfigDrive'
+      volumes: ownUserData(
+        withUserData(
+          resource.spec?.template?.spec?.volumes,
+          source => setDataField(source, 'userData', type, data),
+          'cloudInitConfigDrive'
+        )
       ),
     });
   };

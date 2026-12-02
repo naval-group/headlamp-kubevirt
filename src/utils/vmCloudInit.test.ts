@@ -60,3 +60,16 @@ describe('findUserDataVolume with data that cannot be inspected', () => {
     }
   });
 });
+
+describe('base64 ConfigDrive user data', () => {
+  it('is read as Ignition or cloud-init from its decoded content', () => {
+    const ign = btoa('{"ignition":{"version":"3.3.0"}}');
+    const cc = btoa('#cloud-config\nhostname: a\n');
+    expect(
+      findUserDataVolume([{ name: 'cd', cloudInitConfigDrive: { userDataBase64: ign } }])?.mode
+    ).toBe('ignition');
+    expect(
+      findUserDataVolume([{ name: 'cd', cloudInitConfigDrive: { userDataBase64: cc } }])?.mode
+    ).toBe('cloudInit');
+  });
+});
