@@ -713,12 +713,6 @@ export default function VMFormFull({
   // form's own edits, whose volume objects are remembered here
   const ownUserDataVolumes = React.useRef(new WeakSet<object>());
   const [modeReadFor, setModeReadFor] = useState<object | undefined>(userDataVolume?.volume);
-  if (userDataVolume?.volume !== modeReadFor) {
-    setModeReadFor(userDataVolume?.volume);
-    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
-      setChosenUserDataMode(userDataVolume.mode);
-    }
-  }
   /** Volumes with the user-data volume replaced by the form (remembered as the form's own). */
   const ownUserData = (volumes: KubeResourceBuilder[]) => {
     const found = findUserDataVolume(volumes);
@@ -760,6 +754,23 @@ export default function VMFormFull({
   const [ignitionDataType, setIgnitionDataType] = useState<'inline' | 'base64' | 'secret'>(
     ignitionDataSecret ? 'secret' : ignitionDataBase64 ? 'base64' : 'inline'
   );
+  /** Set the inline/base64/Secret choices from a user-data source (when another one is shown). */
+  function resetDataTypes(source: KubeResourceBuilder | undefined) {
+    const userType = source?.secretRef ? 'secret' : source?.userDataBase64 ? 'base64' : 'inline';
+    setCloudInitUserDataType(userType);
+    setIgnitionDataType(userType);
+    setCloudInitNetworkDataType(
+      source?.networkDataSecretRef ? 'secret' : source?.networkDataBase64 ? 'base64' : 'inline'
+    );
+  }
+  // A user-data volume replaced from outside the form: read its mode and data types again
+  if (userDataVolume?.volume !== modeReadFor) {
+    setModeReadFor(userDataVolume?.volume);
+    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
+      setChosenUserDataMode(userDataVolume.mode);
+      resetDataTypes(userDataVolume.volume[userDataVolume.key]);
+    }
+  }
   const [showDiskForm, setShowDiskForm] = useState(false);
   const [diskEditIndex, setDiskEditIndex] = useState<number | null>(null);
   const [diskFormData, setDiskFormData] = useState<AdditionalDisk>({
@@ -2365,8 +2376,13 @@ export default function VMFormFull({
     setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const current = findUserDataVolume(volumes);
-    // A ConfigDrive can carry either: only the editor changes, its data (e.g. a Secret) is kept
-    if (current?.key === 'cloudInitConfigDrive') return;
+    // User data in a Secret cannot be converted or inspected: keep it and only change the editor
+    // (a ConfigDrive can carry either kind)
+    if (current?.key === 'cloudInitConfigDrive' && current.volume.cloudInitConfigDrive.secretRef) {
+      resetDataTypes(current.volume.cloudInitConfigDrive);
+      return;
+    }
+    resetDataTypes(undefined); // the new data below is inline
     // Keep the volume's name (its disk refers to it) and position; replace only its source
     const volumeName = current?.volume.name || DEFAULT_USER_DATA_VOLUME;
     const newVolume =

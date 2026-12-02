@@ -144,4 +144,47 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
     // No change was written: the volume still uses the Secret
     expect(latest.current).toBeNull();
   });
+
+  it('switching an inline Ignition ConfigDrive back to Cloud-Init writes cloud-init data', () => {
+    const latest: { current: Record<string, any> | null } = { current: null }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    function Tracked() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const [resource, setResource] = useState<any>(
+        vmWithConfigDrive({ userData: '{"ignition":{"version":"3.3.0"}}' })
+      );
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Tracked />);
+    fireEvent.click(document.querySelector('input[type="radio"][value="cloudInit"]') as Element);
+    expect(latest.current?.spec.template.spec.volumes).toEqual([
+      { name: 'cd', cloudInitNoCloud: { userData: '#cloud-config\n' } },
+    ]);
+  });
+
+  it('shows the Secret choice for user data in a Secret after a template is loaded', () => {
+    const { rerender } = render(
+      <VMFormFull
+        resource={vmWithConfigDrive({ userData: '#cloud-config\n' })}
+        onChange={() => {}}
+      />
+    );
+    const template = vmWithConfigDrive({
+      secretRef: { name: 'ud' },
+      networkDataSecretRef: { name: 'nd' },
+    });
+    rerender(<VMFormFull resource={template} onChange={() => {}} />);
+    const secret = document.querySelectorAll(
+      'input[type="radio"][value="secret"]'
+    )[0] as HTMLInputElement;
+    expect(secret.checked).toBe(true);
+  });
 });
