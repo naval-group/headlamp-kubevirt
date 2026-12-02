@@ -112,6 +112,8 @@ export function buildInterface(entry: NetworkInterface): Obj {
   if (changed && entry.binding !== 'other') {
     for (const key of BINDING_KEYS) delete out[key];
     out[EDITABLE_KEY[entry.binding]] = {};
+    // Port forwarding exists only with masquerade/passt: KubeVirt rejects ports on a bridge
+    if (entry.binding === 'bridge') delete out.ports;
   }
   return out;
 }

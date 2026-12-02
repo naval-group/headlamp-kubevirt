@@ -192,3 +192,23 @@ describe('empty interface name', () => {
     expect(readInterfaces(spec)[0].name).toBe('');
   });
 });
+
+describe('switching to bridge', () => {
+  it('drops masquerade port forwarding, which KubeVirt rejects on a bridge', () => {
+    const spec = {
+      domain: {
+        devices: { interfaces: [{ name: 'default', masquerade: {}, ports: [{ port: 22 }] }] },
+      },
+      networks: [{ name: 'default', pod: {} }],
+    };
+    const read = readInterfaces(spec);
+    read[0] = { ...read[0], binding: 'bridge' };
+    expect(buildInterfacesAndNetworks(read, spec).interfaces).toEqual([
+      { name: 'default', bridge: {} },
+    ]);
+    // Unchanged binding keeps the ports
+    expect(buildInterfacesAndNetworks(readInterfaces(spec), spec).interfaces[0].ports).toEqual([
+      { port: 22 },
+    ]);
+  });
+});
