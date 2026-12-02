@@ -2153,8 +2153,13 @@ export default function VMFormFull({
   // Advanced Details handlers
   const handleFirmwareChange = (type: FirmwareType) => {
     // Keep uuid and serial: the guest sees them as its machine identity
+    const domain = resource.spec?.template?.spec?.domain;
     updateDomain({
-      firmware: withFirmwareType(resource.spec?.template?.spec?.domain?.firmware, type),
+      firmware: withFirmwareType(domain?.firmware, type),
+      // KubeVirt requires SMM for Secure Boot
+      ...(type === 'uefi-secure' && {
+        features: { ...(domain?.features || {}), smm: { enabled: true } },
+      }),
     });
   };
 

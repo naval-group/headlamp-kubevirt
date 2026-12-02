@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
@@ -113,5 +113,38 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
     }
     render(<Harness />);
     expect(screen.getByText('UEFI with Secure Boot')).toBeInTheDocument();
+  });
+
+  it('choosing UEFI with Secure Boot also enables SMM and keeps other features', () => {
+    const start = vm();
+    start.spec.template.spec.domain.features = { acpi: {} };
+    const latest = { current: start };
+    function Harness() {
+      const [resource, setResource] = useState(start);
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Harness />);
+    const select = screen
+      .getAllByText('BIOS Legacy')
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(select);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('UEFI with Secure Boot'));
+    const domain = latest.current.spec.template.spec.domain;
+    expect(domain.features).toEqual({ acpi: {}, smm: { enabled: true } });
+    expect(domain.firmware).toEqual({
+      uuid: 'u-1',
+      serial: 's-1',
+      bootloader: { efi: { secureBoot: true } },
+    });
   });
 });
