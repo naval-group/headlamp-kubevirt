@@ -799,6 +799,14 @@ export default function VMFormFull({
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [volumeSnapshots, setVolumeSnapshots] = useState<string[]>([]);
   const [dataVolumes, setDataVolumes] = useState<string[]>([]);
+  // The DataVolumes the VM used when the form opened (fallback when they cannot be listed)
+  const initialDvNames = React.useRef<Set<string>>(
+    new Set(
+      (resource.spec?.template?.spec?.volumes || [])
+        .map((v: KubeResourceBuilder) => v.dataVolume?.name)
+        .filter(Boolean)
+    )
+  );
   // Whether the namespace's DataVolumes and PVCs were listed (null until both answered)
   const [dvListed, setDvListed] = useState<boolean | null>(null);
   const [pvcListed, setPvcListed] = useState<boolean | null>(null);
@@ -1619,14 +1627,13 @@ export default function VMFormFull({
   };
 
   // Editing a VM: a disk whose DataVolume (or PVC) already exists in the cluster cannot be
-  // re-sourced or resized through its template, which KubeVirt only uses to create it. Until
-  // both lists have loaded (or when listing is not allowed), every templated disk counts as
-  // existing.
+  // re-sourced or resized through its template, which KubeVirt only uses to create it.
   const diskHasExistingDataVolume = (disk: AdditionalDisk) => {
     if (!editMode || !disk.dataVolumeName || disk.sourceType === 'dataVolumeExisting') {
       return false;
     }
-    if (!dvListed || !pvcListed) return true;
+    // Lists unavailable: assume the DataVolumes of the VM as the form first loaded it exist
+    if (!dvListed || !pvcListed) return initialDvNames.current.has(disk.dataVolumeName);
     return dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName);
   };
   const editedDisk = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex] : undefined;
@@ -1649,8 +1656,21 @@ export default function VMFormFull({
     const editedVolume = (resource.spec?.template?.spec?.volumes || []).find(
       (v: KubeResourceBuilder) => editedName !== null && v.name === editedName
     );
-    if (diskFormData.name !== editedName && diskNameTaken(diskFormData.name, editedVolume)) {
+    // A new DataVolumeTemplate ("<vm>-<name>") is built for a new disk or a changed source
+    const buildsNewDvt =
+      ['clone', 'snapshot', 'dataVolume', 'blank'].includes(diskFormData.sourceType) &&
+      (diskEditIndex === null ||
+        diskSourceChanged(currentAdditionalDisks[diskEditIndex], diskFormData));
+    if (
+      (diskFormData.name !== editedName || buildsNewDvt) &&
+      diskNameTaken(diskFormData.name, editedVolume)
+    ) {
       enqueueSnackbar(`A disk named "${diskFormData.name}" already exists`, { variant: 'error' });
+      return;
+    }
+    // Names like "root" or "boot" are kept for the OS disk and hidden from this list
+    if (diskFormData.name !== editedName && isBootOrCloudInitVolume({ name: diskFormData.name })) {
+      enqueueSnackbar(`"${diskFormData.name}" is reserved for the OS disk`, { variant: 'error' });
       return;
     }
 
@@ -1729,7 +1749,7 @@ export default function VMFormFull({
         const oldFilesystem = existingFilesystems.find(
           (fs: KubeResourceBuilder) => fs.name === oldDisk.name
         );
-        if (!oldDevice && oldFilesystem) {
+        if (!oldDevice && oldFilesystem && keepVolume) {
           // Shared with the guest as a filesystem (virtiofs): it stays one, renamed if needed
           newFilesystems = existingFilesystems.map((fs: KubeResourceBuilder) =>
             fs === oldFilesystem ? { ...fs, name: diskFormData.name } : fs

@@ -13,6 +13,9 @@ export function isBootDvt(dvt: Obj | undefined): boolean {
   return !!(dvt?.spec?.sourceRef || dvt?.metadata?.name?.endsWith('-boot-volume'));
 }
 
+/** OS disk names: "root", "rootdisk", "boot", "bootdisk", alone or after a "-"/"_" prefix. */
+const OS_DISK_NAME = /(^|[-_])(root|rootdisk|boot|bootdisk)$/;
+
 /**
  * Whether a volume is shown in the boot or cloud-init sections instead of the additional-disk
  * list: the cloud-init volume, the form's own boot disk ("rootdisk" or "<vm>-boot-volume") and the
@@ -20,9 +23,6 @@ export function isBootDvt(dvt: Obj | undefined): boolean {
  * which the form has always kept out of the list so it cannot be removed by mistake). Other names
  * that only contain "root" or "boot" (e.g. "bootstrap-data") are additional disks.
  */
-/** OS disk names: "root", "rootdisk", "boot", "bootdisk", alone or after a "-"/"_" prefix. */
-const OS_DISK_NAME = /(^|[-_])(root|rootdisk|boot|bootdisk)$/;
-
 export function isBootOrCloudInitVolume(volume: Obj, dvts: Obj[] = []): boolean {
   if (volume?.cloudInitNoCloud || volume?.cloudInitConfigDrive) return true;
   const name: string = volume?.name || '';

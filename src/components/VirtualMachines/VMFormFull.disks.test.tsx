@@ -330,4 +330,34 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(latest.current.spec.template.spec.domain.devices.disks[0].serial).toBe('DATA01');
     expect(latest.current.spec.dataVolumeTemplates[0].spec.storage.volumeMode).toBe('Filesystem');
   });
+
+  it('a filesystem whose source changes to an empty disk becomes a disk', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'shared',
+      persistentVolumeClaim: { claimName: 's' },
+    });
+    vm.spec.template.spec.domain.devices.filesystems = [{ name: 'shared', virtiofs: {} }];
+    const latest = renderForm(vm);
+    fireEvent.click(rowButtons('shared')[0]); // pencil
+    const sourceSelect = screen
+      .getAllByText(/^PVC/)
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(sourceSelect);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('Empty Disk'));
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    const devices = latest.current.spec.template.spec.domain.devices;
+    expect(devices.filesystems).toBeUndefined();
+    expect(devices.disks.map((d: Resource) => d.name)).toContain('shared');
+  });
+
+  it('refuses a disk name reserved for the OS disk', () => {
+    const latest = renderForm(vmWithDisks());
+    const before = latest.current;
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    fireEvent.change(screen.getByDisplayValue(/^disk-/), { target: { value: 'boot' } });
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(latest.current).toBe(before);
+  });
 });
