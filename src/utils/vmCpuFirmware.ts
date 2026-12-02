@@ -26,12 +26,10 @@ export function withCpuTopology(
 /**
  * `cpu` for the simple vCPU field: `vcpus` cores on one socket with one thread. Sockets and threads
  * are removed (else the VM would get cores x sockets x threads vCPUs, not the number shown); model,
- * features and the other fields are kept. A sockets-based layout scales sockets instead.
+ * features and the other fields are kept. A CPU-hotplug layout scales sockets instead.
  */
 export function withSimpleVcpus(cpu: Obj | undefined, vcpus: number): Obj {
   const c = cpu || {};
-  // A sockets-based layout (CPU hotplug: maxSockets, or sockets with one core and one thread)
-  // keeps scaling sockets, so the change can be hot-plugged
   // A CPU-hotplug layout (maxSockets set, one core and one thread per socket) scales sockets, so
   // the change can be hot-plugged; maxSockets is raised if needed (KubeVirt rejects more sockets
   // than maxSockets). Any other layout gets cores: guests such as Windows client editions use
