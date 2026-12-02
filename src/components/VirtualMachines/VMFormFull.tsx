@@ -882,6 +882,11 @@ export default function VMFormFull({
   React.useEffect(() => {
     if (!namespace) return;
     let cancelled = false;
+    // Another namespace: forget the previous namespace's DataVolumes and PVCs until listed again
+    setDataVolumes([]);
+    setPvcs([]);
+    setDvListed(null);
+    setPvcListed(null);
 
     // Fetch ConfigMaps
     ApiProxy.request(`/api/v1/namespaces/${namespace}/configmaps`)
@@ -1589,7 +1594,11 @@ export default function VMFormFull({
    * for it would get ("<vm>-<name>"; a renamed disk keeps its old DataVolume name), in the VM or
    * in the namespace. The disk being edited (`ownVolume`) does not count.
    */
-  const diskNameTaken = (diskName: string, ownVolume?: KubeResourceBuilder) => {
+  const diskNameTaken = (
+    diskName: string,
+    ownVolume?: KubeResourceBuilder,
+    checkNamespace = true
+  ) => {
     const vols: KubeResourceBuilder[] = resource.spec?.template?.spec?.volumes || [];
     const vmN = resource.metadata?.name || '';
     const dvName = vmN ? `${vmN}-${diskName}` : diskName;
@@ -1603,8 +1612,7 @@ export default function VMFormFull({
           ) ||
           // A DataVolume or PVC left in the namespace (e.g. by a removed disk): a template with
           // its name would attach the old data instead of creating a new disk
-          dataVolumes.includes(dvName) ||
-          pvcs.includes(dvName)))
+          (checkNamespace && (dataVolumes.includes(dvName) || pvcs.includes(dvName)))))
     );
   };
 
@@ -1667,7 +1675,8 @@ export default function VMFormFull({
         diskSourceChanged(currentAdditionalDisks[diskEditIndex], diskFormData));
     if (
       (diskFormData.name !== editedName || buildsNewDvt) &&
-      diskNameTaken(diskFormData.name, editedVolume)
+      // The namespace's DataVolumes matter only when a new template is built
+      diskNameTaken(diskFormData.name, editedVolume, buildsNewDvt)
     ) {
       enqueueSnackbar(`A disk named "${diskFormData.name}" already exists`, { variant: 'error' });
       return;
@@ -1991,10 +2000,12 @@ export default function VMFormFull({
   };
 
   const addSpecialVolume = () => {
-    const volumeNumber =
+    let volumeNumber =
       currentAdditionalDisks.filter(d =>
         ['configMap', 'secret', 'serviceAccount'].includes(d.sourceType)
       ).length + 1;
+    // First unused volume-<n> (a removed volume can leave a gap)
+    while (diskNameTaken(`volume-${volumeNumber}`, undefined, false)) volumeNumber++;
     const newDiskName = `volume-${volumeNumber}`;
 
     const volumes = resource.spec?.template?.spec?.volumes || [];

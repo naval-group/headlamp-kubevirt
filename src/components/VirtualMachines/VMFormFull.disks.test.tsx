@@ -16,7 +16,10 @@ vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
       listingFails.value && url.includes('/datavolumes')
         ? Promise.reject(new Error('forbidden'))
         : Promise.resolve({
-            items: url.includes('/datavolumes') ? [{ metadata: { name: 'vm-a-scratch' } }] : [],
+            // vm-a-disk-3 was left in the namespace by a removed disk
+            items: url.includes('/datavolumes')
+              ? [{ metadata: { name: 'vm-a-scratch' } }, { metadata: { name: 'vm-a-disk-3' } }]
+              : [],
           })
     ),
   },
@@ -361,9 +364,28 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(latest.current).toBe(before);
   });
 
-  it('a new disk does not reuse the name of a DataVolume left in the namespace', async () => {
+  it('a new disk does not get the name of a DataVolume left in the namespace', async () => {
     const vm = vmWithDisks();
-    // vm-a-scratch exists in the namespace (see the ApiProxy mock); its disk was removed
+    vm.spec.dataVolumeTemplates = [];
+    vm.spec.template.spec.volumes = vm.spec.template.spec.volumes.filter(
+      (v: Resource) => v.name !== 'scratch'
+    );
+    vm.spec.template.spec.domain.devices.disks = vm.spec.template.spec.domain.devices.disks.filter(
+      (d: Resource) => d.name !== 'scratch'
+    );
+    renderForm(vm);
+    await listsLoaded();
+    // 2 listed disks + 1 = disk-3, whose DataVolume vm-a-disk-3 is still in the namespace
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    expect(screen.getByDisplayValue('disk-4')).toBeInTheDocument();
+  });
+
+  it('renaming a disk is not blocked by an unrelated DataVolume in the namespace', async () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({ name: 'tmp', emptyDisk: { capacity: '1Gi' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'tmp', disk: { bus: 'virtio' } });
+    // vm-a-scratch exists in the namespace; renaming the empty disk "tmp" to "scratch2" is fine,
+    // and so is "scratch" for a disk that keeps its source (no new DataVolume)
     vm.spec.dataVolumeTemplates = [];
     vm.spec.template.spec.volumes = vm.spec.template.spec.volumes.filter(
       (v: Resource) => v.name !== 'scratch'
@@ -373,11 +395,11 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     );
     const latest = renderForm(vm);
     await listsLoaded();
-    const before = latest.current;
-    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
-    fireEvent.change(screen.getByDisplayValue(/^disk-/), { target: { value: 'scratch' } });
+    fireEvent.click(rowButtons('tmp')[0]); // pencil
+    fireEvent.change(screen.getByDisplayValue('tmp'), { target: { value: 'scratch' } });
     fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
-    // Refused: nothing was written
-    expect(latest.current).toBe(before);
+    expect(latest.current.spec.template.spec.volumes.map((v: Resource) => v.name)).toContain(
+      'scratch'
+    );
   });
 });
