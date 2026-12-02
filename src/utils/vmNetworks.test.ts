@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildInterfacesAndNetworks,
   detectBinding,
+  duplicateInterfaceNames,
   NetworkInterface,
+  nextInterfaceName,
   readInterfaces,
 } from './vmNetworks';
 
@@ -131,5 +133,52 @@ describe('buildInterfacesAndNetworks', () => {
     spec.networks.push({ name: 'orphan', multus: { networkName: 'networks/x' } });
     const { networks } = buildInterfacesAndNetworks(readInterfaces(spec), spec);
     expect(networks.some(n => n.name === 'orphan')).toBe(true);
+  });
+});
+
+describe('interface names', () => {
+  it('two NICs briefly sharing a name while renaming keep their own networks', () => {
+    const spec = {
+      domain: {
+        devices: {
+          interfaces: [
+            { name: 'net-1', masquerade: {} },
+            { name: 'net-1', bridge: {} },
+          ],
+        },
+      },
+      networks: [
+        { name: 'net-1', pod: {} },
+        { name: 'net-1', multus: { networkName: 'vlan10' } },
+      ],
+    };
+    const read = readInterfaces(spec);
+    expect(read[1].type).toBe('nad');
+    expect(read[1].nadName).toBe('vlan10');
+    // Finishing the rename keeps the NAD
+    read[1] = { ...read[1], name: 'net-11' };
+    expect(buildInterfacesAndNetworks(read, spec).networks).toEqual([
+      { name: 'net-1', pod: {} },
+      { name: 'net-11', multus: { networkName: 'vlan10' } },
+    ]);
+  });
+  it('new NICs get an unused name, and duplicates are reported', () => {
+    expect(nextInterfaceName([{ name: 'net-1' }])).toBe('net-2');
+    expect(nextInterfaceName([{ name: 'a' }, { name: 'net-2' }])).toBe('net-3');
+    expect([...duplicateInterfaceNames([{ name: 'a' }, { name: 'b' }, { name: 'a' }])]).toEqual([
+      'a',
+    ]);
+  });
+  it('changing the binding of a core passt NIC removes passt', () => {
+    const spec = {
+      domain: { devices: { interfaces: [{ name: 'default', passt: {} }] } },
+      networks: [{ name: 'default', pod: {} }],
+    };
+    const read = readInterfaces(spec);
+    expect(read[0].bindingLabel).toBe('passt (core binding)');
+    read[0] = { ...read[0], binding: 'masquerade' };
+    expect(buildInterfacesAndNetworks(read, spec).interfaces).toEqual([
+      { name: 'default', masquerade: {} },
+    ]);
   });
 });

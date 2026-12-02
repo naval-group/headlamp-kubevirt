@@ -35,6 +35,8 @@ const BINDING_KEYS = [
   'masquerade',
   'bridge',
   'passtBinding',
+  // Core passt binding of older KubeVirt versions (now the passt binding plugin)
+  'passt',
   'binding',
   'sriov',
   'macvtap',
@@ -57,6 +59,7 @@ export function detectBinding(iface: Obj | undefined): {
   if (iface.passtBinding !== undefined) return { binding: 'passt', label: 'passt' };
   if (iface.binding?.name)
     return { binding: 'other', label: `${iface.binding.name} (binding plugin)` };
+  if (iface.passt !== undefined) return { binding: 'other', label: 'passt (core binding)' };
   for (const key of ['sriov', 'macvtap', 'slirp']) {
     if (iface[key] !== undefined) return { binding: 'other', label: key };
   }
@@ -64,12 +67,19 @@ export function detectBinding(iface: Obj | undefined): {
   return { binding: 'other', label: 'default' };
 }
 
-/** Read the VM's interfaces, each with the network of the same name. */
+/**
+ * Read the VM's interfaces, each with the network of the same name. Each network is used once:
+ * while a NIC is being renamed, two NICs can briefly share a name, and the second one must keep
+ * its own network (the form writes interfaces and networks in the same order).
+ */
 export function readInterfaces(templateSpec: Obj | undefined): NetworkInterface[] {
   const interfaces: Obj[] = templateSpec?.domain?.devices?.interfaces || [];
   const networks: Obj[] = templateSpec?.networks || [];
+  const taken = new Set<number>();
   return interfaces.map((iface, idx) => {
-    const network = networks.find(n => n?.name === iface?.name);
+    const netIdx = networks.findIndex((n, i) => !taken.has(i) && n?.name === iface?.name);
+    if (netIdx !== -1) taken.add(netIdx);
+    const network = netIdx !== -1 ? networks[netIdx] : undefined;
     const { binding, label } = detectBinding(iface);
     return {
       name: iface?.name || `net-${idx}`,
@@ -138,4 +148,20 @@ export function buildInterfacesAndNetworks(
     if (!used.has(n?.name) && !formInterfaceNames.has(n?.name)) networks.push(n);
   }
   return { interfaces, networks };
+}
+
+/** The first "net-<n>" name no interface uses. */
+export function nextInterfaceName(entries: { name: string }[]): string {
+  const names = new Set(entries.map(e => e.name));
+  let n = entries.length;
+  while (names.has(`net-${n}`)) n++;
+  return `net-${n}`;
+}
+
+/** Names used by more than one interface (KubeVirt rejects them). */
+export function duplicateInterfaceNames(entries: { name: string }[]): Set<string> {
+  const seen = new Set<string>();
+  const dup = new Set<string>();
+  for (const e of entries) (seen.has(e.name) ? dup : seen).add(e.name);
+  return dup;
 }

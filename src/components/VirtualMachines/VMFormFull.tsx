@@ -46,7 +46,9 @@ import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
   buildInterfacesAndNetworks,
+  duplicateInterfaceNames,
   NetworkInterface,
+  nextInterfaceName,
   readInterfaces,
 } from '../../utils/vmNetworks';
 import DataSource from '../BootableVolumes/DataSource';
@@ -362,6 +364,7 @@ export default function VMFormFull({
     () => readInterfaces(resource.spec?.template?.spec),
     [resource.spec?.template?.spec]
   );
+  const duplicateNames = duplicateInterfaceNames(currentNetworkInterfaces);
 
   // Run strategy
   const runStrategy = resource.spec?.runStrategy || 'Always';
@@ -1338,7 +1341,7 @@ export default function VMFormFull({
   };
 
   const addNetworkInterface = () => {
-    const newName = `net-${currentNetworkInterfaces.length}`;
+    const newName = nextInterfaceName(currentNetworkInterfaces);
     const newInterfaces = [
       ...currentNetworkInterfaces,
       {
@@ -3182,6 +3185,8 @@ export default function VMFormFull({
                     value={iface.name}
                     onChange={e => updateNetworkInterface(index, { name: e.target.value })}
                     size="small"
+                    error={duplicateNames.has(iface.name)}
+                    helperText={duplicateNames.has(iface.name) ? 'Name already used' : undefined}
                   />
                 </Grid>
                 <Grid item xs={3}>
