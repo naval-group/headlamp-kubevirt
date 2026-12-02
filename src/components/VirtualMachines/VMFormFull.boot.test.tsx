@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { render } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
@@ -88,6 +88,28 @@ describe('VMFormFull boot volume', { timeout: 15000 }, () => {
     ]);
     expect(spec.template.spec.domain.devices.disks).toEqual([
       { name: 'rootdisk', disk: { bus: 'virtio' }, bootOrder: 1 },
+    ]);
+  });
+
+  it('renames the form own boot volume and disk with the VM (boot image picked before the name)', () => {
+    const vm = externalVM();
+    vm.metadata.name = '';
+    vm.spec.dataVolumeTemplates[0].metadata.name = '-boot-volume';
+    vm.spec.template.spec.volumes = [
+      { name: '-boot-volume', dataVolume: { name: '-boot-volume' } },
+    ];
+    vm.spec.template.spec.domain.devices.disks = [
+      { name: '-boot-volume', disk: { bus: 'virtio' } },
+    ];
+    const latest = renderForm(vm, false);
+    fireEvent.change(screen.getAllByLabelText(/^Name/)[0], { target: { value: 'myvm' } });
+    const spec = latest.current.spec;
+    expect(spec.dataVolumeTemplates[0].metadata.name).toBe('myvm-boot-volume');
+    expect(spec.template.spec.volumes).toEqual([
+      { name: 'myvm-boot-volume', dataVolume: { name: 'myvm-boot-volume' } },
+    ]);
+    expect(spec.template.spec.domain.devices.disks).toEqual([
+      { name: 'myvm-boot-volume', disk: { bus: 'virtio' } },
     ]);
   });
 });
