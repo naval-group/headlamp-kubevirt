@@ -164,19 +164,19 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(screen.queryByText(/DataVolume already exists/)).not.toBeInTheDocument();
   });
 
-  it('saving a CD-ROM or LUN without a bus does not set one', () => {
+  it('saving a LUN (or CD-ROM) without a bus does not set one', () => {
     const vm = vmWithDisks();
     vm.spec.template.spec.volumes.push({
       name: 'iso',
       persistentVolumeClaim: { claimName: 'iso' },
     });
-    vm.spec.template.spec.domain.devices.disks.push({ name: 'iso', cdrom: {} });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'iso', lun: {} }); // CD-ROMs may be in their own section
     const latest = renderForm(vm);
     fireEvent.click(rowButtons('iso')[0]); // pencil
     fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
     expect(
       latest.current.spec.template.spec.domain.devices.disks.find((d: Resource) => d.name === 'iso')
-    ).toEqual({ name: 'iso', cdrom: {} });
+    ).toEqual({ name: 'iso', lun: {} });
   });
 
   it('remove buttons are disabled while a disk is being edited', () => {
@@ -303,7 +303,7 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
       spec: { sourceRef: { kind: 'DataSource', name: 'virtio-win' } },
     });
     vm.spec.template.spec.volumes.push({ name: 'drivers', dataVolume: { name: 'vm-a-drivers' } });
-    vm.spec.template.spec.domain.devices.disks.push({ name: 'drivers', cdrom: { bus: 'sata' } });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'drivers', disk: { bus: 'sata' } });
     renderForm(vm, false);
     fireEvent.click(rowButtons('drivers')[0]); // pencil
     expect(screen.getByText(/cannot edit this disk's DataVolume source/)).toBeInTheDocument();
