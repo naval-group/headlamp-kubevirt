@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
-import { render, screen } from '@testing-library/react';
-import React from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import VMFormFull from './VMFormFull';
 
@@ -42,5 +42,56 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
       'input[type="radio"][value="cloudInit"]'
     ) as HTMLInputElement;
     expect(checked.checked).toBe(true);
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const vmWithConfigDrive = (source: Record<string, any>) => ({
+    apiVersion: 'kubevirt.io/v1',
+    kind: 'VirtualMachine',
+    metadata: { name: 'vm-a', namespace: 'tenant-a' },
+    spec: {
+      template: {
+        spec: {
+          domain: { devices: { disks: [{ name: 'cd', disk: { bus: 'virtio' } }] } },
+          volumes: [{ name: 'cd', cloudInitConfigDrive: source }],
+        },
+      },
+    },
+  });
+
+  function Harness({ initial }: { initial: ReturnType<typeof vmWithConfigDrive> }) {
+    const [resource, setResource] = useState(initial);
+    return <VMFormFull resource={resource} onChange={setResource} editMode />;
+  }
+
+  const modeChecked = (mode: string) =>
+    (document.querySelector(`input[type="radio"][value="${mode}"]`) as HTMLInputElement).checked;
+
+  it('stays in Ignition mode when the Ignition text is cleared', () => {
+    render(
+      <Harness initial={vmWithConfigDrive({ userData: '{"ignition":{"version":"3.3.0"}}' })} />
+    );
+    expect(modeChecked('ignition')).toBe(true);
+    fireEvent.change(screen.getByDisplayValue('{"ignition":{"version":"3.3.0"}}'), {
+      target: { value: '' },
+    });
+    expect(modeChecked('ignition')).toBe(true);
+    expect(screen.getByText('Ignition Config')).toBeInTheDocument();
+  });
+
+  it('stays in Cloud-Init mode when ConfigDrive user data moves to Base64', () => {
+    render(<Harness initial={vmWithConfigDrive({ userData: '#cloud-config\n' })} />);
+    expect(modeChecked('cloudInit')).toBe(true);
+    fireEvent.click(document.querySelectorAll('input[type="radio"][value="base64"]')[0]);
+    fireEvent.change(screen.getByPlaceholderText('Base64-encoded user data'), {
+      target: { value: 'I2Nsb3VkLWNvbmZpZwo=' },
+    });
+    expect(modeChecked('cloudInit')).toBe(true);
+  });
+
+  it('names the user-data volume in the disk table', () => {
+    render(<Harness initial={vmWithConfigDrive({ userData: '#cloud-config\n' })} />);
+    expect(screen.getAllByText('cd').some(e => e.closest('tr'))).toBe(true);
+    expect(screen.queryByText('cloudinitdisk')).not.toBeInTheDocument();
   });
 });

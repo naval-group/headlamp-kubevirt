@@ -702,11 +702,23 @@ export default function VMFormFull({
   // User Data configuration: the VM's cloud-init NoCloud or ConfigDrive volume (whatever its
   // name). A ConfigDrive is Ignition only when it carries an Ignition config.
   const userDataVolume = findUserDataVolume(resource.spec?.template?.spec?.volumes);
-  const userDataMode = userDataVolume?.mode ?? 'cloudInit';
+  // The mode is read from the data once, when the form opens, and then only changed by the Mode
+  // radio: guessing it from the data on every change would flip the editor while the user edits
+  // (e.g. clearing the Ignition text, or moving cloud-init user data to a Secret).
+  const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
+    userDataVolume?.mode ?? 'cloudInit'
+  );
+  // Ignition is only ever on a ConfigDrive
+  const userDataMode =
+    userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
   const cloudInitSource =
-    userDataVolume?.mode === 'cloudInit' ? userDataVolume.volume[userDataVolume.key] : undefined;
+    userDataVolume && userDataMode === 'cloudInit'
+      ? userDataVolume.volume[userDataVolume.key]
+      : undefined;
   const ignitionSource =
-    userDataVolume?.mode === 'ignition' ? userDataVolume.volume.cloudInitConfigDrive : undefined;
+    userDataVolume && userDataMode === 'ignition'
+      ? userDataVolume.volume.cloudInitConfigDrive
+      : undefined;
 
   // Parse Cloud-Init data
   const cloudInitUserData = cloudInitSource?.userData || '';
@@ -2333,6 +2345,7 @@ export default function VMFormFull({
   };
 
   const handleUserDataModeChange = (mode: 'cloudInit' | 'ignition') => {
+    setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const current = findUserDataVolume(volumes);
     // Keep the volume's name (its disk refers to it) and position; replace only its source
@@ -3316,7 +3329,9 @@ export default function VMFormFull({
               {/* CloudInit Disk (readonly) */}
               <TableRow>
                 <TableCell>
-                  <Typography variant="body2">cloudinitdisk</Typography>
+                  <Typography variant="body2">
+                    {userDataVolume?.volume.name || DEFAULT_USER_DATA_VOLUME}
+                  </Typography>
                 </TableCell>
                 <TableCell>
                   <Typography variant="body2" color="text.secondary">
