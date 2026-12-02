@@ -128,3 +128,45 @@ export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<str
 
   return vm;
 }
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Obj = Record<string, any>;
+
+/**
+ * A new VM's spec after the VM is renamed from `oldName` to `newName`: the DataVolumeTemplates
+ * named after the VM ("<oldName>-<suffix>", e.g. those of a "Launch more like this" copy) take the
+ * new name, and so do the volumes that use them. Otherwise two copies of one VM would share their
+ * data disks' DataVolumes. The boot template ("-boot-volume") is left to the form's boot logic.
+ */
+export function withVmDataVolumeNames(spec: Obj, oldName: string, newName: string): Obj {
+  if (!oldName || !newName || oldName === newName) return spec;
+  const prefix = `${oldName}-`;
+  const renames = new Map<string, string>();
+  for (const d of (spec?.dataVolumeTemplates || []) as Obj[]) {
+    const name: string = d?.metadata?.name || '';
+    if (name.startsWith(prefix) && !name.endsWith('-boot-volume')) {
+      renames.set(name, `${newName}-${name.slice(prefix.length)}`);
+    }
+  }
+  if (renames.size === 0) return spec;
+  const tspec = spec.template?.spec || {};
+  return {
+    ...spec,
+    dataVolumeTemplates: (spec.dataVolumeTemplates as Obj[]).map(d =>
+      renames.has(d?.metadata?.name)
+        ? { ...d, metadata: { ...d.metadata, name: renames.get(d.metadata.name) } }
+        : d
+    ),
+    template: {
+      ...spec.template,
+      spec: {
+        ...tspec,
+        volumes: ((tspec.volumes || []) as Obj[]).map(v =>
+          v?.dataVolume && renames.has(v.dataVolume.name)
+            ? { ...v, dataVolume: { ...v.dataVolume, name: renames.get(v.dataVolume.name) } }
+            : v
+        ),
+      },
+    },
+  };
+}

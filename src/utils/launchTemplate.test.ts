@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildLaunchTemplate } from './launchTemplate';
+import { buildLaunchTemplate, withVmDataVolumeNames } from './launchTemplate';
 
 function makeVm(): Record<string, any> {
   return {
@@ -88,5 +88,47 @@ describe('buildLaunchTemplate', () => {
       name: 'default',
       masquerade: {},
     });
+  });
+});
+
+describe('withVmDataVolumeNames', () => {
+  const spec = () => ({
+    dataVolumeTemplates: [
+      { metadata: { name: 'web1-copy-boot-volume' }, spec: {} },
+      { metadata: { name: 'web1-copy-disk-1' }, spec: {} },
+      { metadata: { name: 'shared-data' }, spec: {} },
+    ],
+    template: {
+      spec: {
+        volumes: [
+          { name: 'web1-copy-boot-volume', dataVolume: { name: 'web1-copy-boot-volume' } },
+          { name: 'disk-1', dataVolume: { name: 'web1-copy-disk-1' } },
+          { name: 'other', dataVolume: { name: 'shared-data' } },
+        ],
+      },
+    },
+  });
+  it('renames the data disks named after the VM, and their volumes', () => {
+    const out = withVmDataVolumeNames(spec(), 'web1-copy', 'web2');
+    expect(
+      out.dataVolumeTemplates.map((d: { metadata: { name: string } }) => d.metadata.name)
+    ).toEqual([
+      'web1-copy-boot-volume', // left to the boot logic
+      'web2-disk-1',
+      'shared-data',
+    ]);
+    expect(out.template.spec.volumes[1]).toEqual({
+      name: 'disk-1',
+      dataVolume: { name: 'web2-disk-1' },
+    });
+    expect(out.template.spec.volumes[2]).toEqual({
+      name: 'other',
+      dataVolume: { name: 'shared-data' },
+    });
+  });
+  it('changes nothing without a rename', () => {
+    const s = spec();
+    expect(withVmDataVolumeNames(s, 'web1-copy', 'web1-copy')).toBe(s);
+    expect(withVmDataVolumeNames(s, '', 'web2')).toBe(s);
   });
 });
