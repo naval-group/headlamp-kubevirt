@@ -5280,7 +5280,11 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Cloud-Init (CloudInitNoCloud) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
+                      {/* The volume type actually used: cloud-init can also be on a ConfigDrive */}
+                      Cloud-Init (
+                      {userDataVolume?.key === 'cloudInitConfigDrive'
+                        ? 'ConfigDrive'
+                        : 'NoCloud'}) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
                     </>
                   }
                 />
@@ -5289,8 +5293,7 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Ignition (CloudInitConfigDrive){' '}
-                      <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
+                      Ignition (ConfigDrive) <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
                     </>
                   }
                 />
