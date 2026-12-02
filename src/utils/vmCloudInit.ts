@@ -24,6 +24,11 @@ export function isIgnitionData(source: Obj | undefined): boolean {
   }
 }
 
+/** Network data in any form (only cloud-init has network data; Ignition does not). */
+function hasNetworkData(source: Obj): boolean {
+  return !!(source.networkData || source.networkDataBase64 || source.networkDataSecretRef);
+}
+
 export interface UserDataVolume {
   index: number;
   volume: Obj;
@@ -44,7 +49,7 @@ export function findUserDataVolume(volumes: Obj[] | undefined): UserDataVolume |
     (isIgnitionData(volume.cloudInitConfigDrive) ||
       // A ConfigDrive with only base64/secret data cannot be inspected: keep the old reading
       (volume.cloudInitConfigDrive.userData === undefined &&
-        !volume.cloudInitConfigDrive.networkData))
+        !hasNetworkData(volume.cloudInitConfigDrive)))
       ? 'ignition'
       : 'cloudInit';
   return { index, volume, key, mode };

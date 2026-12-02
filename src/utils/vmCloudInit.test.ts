@@ -51,3 +51,12 @@ describe('withUserData', () => {
     ]);
   });
 });
+
+describe('findUserDataVolume with data that cannot be inspected', () => {
+  it('reads a ConfigDrive with network data in a Secret or base64 as cloud-init', () => {
+    for (const nd of [{ networkDataSecretRef: { name: 'nd' } }, { networkDataBase64: 'eA==' }]) {
+      const v = [{ name: 'cd', cloudInitConfigDrive: { secretRef: { name: 'ud' }, ...nd } }];
+      expect(findUserDataVolume(v)?.mode).toBe('cloudInit');
+    }
+  });
+});

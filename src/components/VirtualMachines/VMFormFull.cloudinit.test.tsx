@@ -94,4 +94,15 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
     expect(screen.getAllByText('cd').some(e => e.closest('tr'))).toBe(true);
     expect(screen.queryByText('cloudinitdisk')).not.toBeInTheDocument();
   });
+
+  it('reads the mode again when another copy of the VM is loaded', () => {
+    const ign = vmWithConfigDrive({ userData: '{"ignition":{"version":"3.3.0"}}' });
+    const { rerender } = render(<VMFormFull resource={ign} onChange={() => {}} editMode />);
+    expect(modeChecked('ignition')).toBe(true);
+    const reloaded = vmWithConfigDrive({ userData: '#cloud-config\n' });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (reloaded.metadata as any).resourceVersion = '2';
+    rerender(<VMFormFull resource={reloaded} onChange={() => {}} editMode />);
+    expect(modeChecked('cloudInit')).toBe(true);
+  });
 });

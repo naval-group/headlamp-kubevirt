@@ -708,6 +708,14 @@ export default function VMFormFull({
   const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
     userDataVolume?.mode ?? 'cloudInit'
   );
+  // Read it again when another copy of the VM is loaded (e.g. the dialog reopened after a save);
+  // the form's own edits do not change resourceVersion
+  const loadedVersion = `${resource.metadata?.uid}/${resource.metadata?.resourceVersion}`;
+  const [modeReadFor, setModeReadFor] = useState(loadedVersion);
+  if (modeReadFor !== loadedVersion) {
+    setModeReadFor(loadedVersion);
+    setChosenUserDataMode(userDataVolume?.mode ?? 'cloudInit');
+  }
   // Ignition is only ever on a ConfigDrive
   const userDataMode =
     userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
