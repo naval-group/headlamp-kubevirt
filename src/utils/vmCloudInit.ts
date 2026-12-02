@@ -39,11 +39,6 @@ export function isIgnitionData(source: Obj | undefined): boolean {
   }
 }
 
-/** Network data in any form (only cloud-init has network data; Ignition does not). */
-function hasNetworkData(source: Obj): boolean {
-  return !!(source.networkData || source.networkDataBase64 || source.networkDataSecretRef);
-}
-
 export interface UserDataVolume {
   index: number;
   volume: Obj;
@@ -59,14 +54,10 @@ export function findUserDataVolume(volumes: Obj[] | undefined): UserDataVolume |
   if (index === -1) return null;
   const volume = list[index];
   const key: UserDataKey = volume.cloudInitNoCloud ? 'cloudInitNoCloud' : 'cloudInitConfigDrive';
+  // User data in a Secret cannot be inspected: it is read as cloud-init (the common case, e.g.
+  // cloudbase-init on Windows); the Mode radio switches the editor without changing the data
   const mode =
-    key === 'cloudInitConfigDrive' &&
-    (isIgnitionData(volume.cloudInitConfigDrive) ||
-      // User data in a Secret cannot be inspected: without network data, keep the old reading
-      // (the Mode radio switches the editor without changing the data)
-      (volume.cloudInitConfigDrive.userData === undefined &&
-        volume.cloudInitConfigDrive.userDataBase64 === undefined &&
-        !hasNetworkData(volume.cloudInitConfigDrive)))
+    key === 'cloudInitConfigDrive' && isIgnitionData(volume.cloudInitConfigDrive)
       ? 'ignition'
       : 'cloudInit';
   return { index, volume, key, mode };

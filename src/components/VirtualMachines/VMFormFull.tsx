@@ -719,6 +719,27 @@ export default function VMFormFull({
     if (found) ownUserDataVolumes.current.add(found.volume);
     return volumes;
   };
+  /**
+   * Template spec changes for new user-data volumes: the volumes, and a disk for the user-data
+   * volume when it has none (a volume without a disk is never attached to the guest).
+   */
+  const withUserDataVolumes = (volumes: KubeResourceBuilder[]) => {
+    const own = ownUserData(volumes);
+    const found = findUserDataVolume(own);
+    const domain = resource.spec?.template?.spec?.domain;
+    const disks: KubeResourceBuilder[] = domain?.devices?.disks || [];
+    if (!found || disks.some(d => d.name === found.volume.name)) return { volumes: own };
+    return {
+      volumes: own,
+      domain: {
+        ...domain,
+        devices: {
+          ...domain?.devices,
+          disks: [...disks, { name: found.volume.name, disk: { bus: 'virtio' } }],
+        },
+      },
+    };
+  };
   // Ignition is only ever on a ConfigDrive
   const userDataMode =
     userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
@@ -2378,8 +2399,19 @@ export default function VMFormFull({
     const current = findUserDataVolume(volumes);
     // User data in a Secret cannot be converted or inspected: keep it and only change the editor
     // (a ConfigDrive can carry either kind)
-    if (current?.key === 'cloudInitConfigDrive' && current.volume.cloudInitConfigDrive.secretRef) {
-      resetDataTypes(current.volume.cloudInitConfigDrive);
+    const currentSource = current?.volume[current.key];
+    if (currentSource?.secretRef) {
+      resetDataTypes(currentSource);
+      // Ignition needs a ConfigDrive: move the source (with its Secret) there; otherwise keep it
+      if (mode === 'ignition' && current?.key === 'cloudInitNoCloud') {
+        updateTemplateSpec({
+          volumes: ownUserData(
+            volumes.map((v: KubeResourceBuilder, i: number) =>
+              i === current.index ? { name: v.name, cloudInitConfigDrive: currentSource } : v
+            )
+          ),
+        });
+      }
       return;
     }
     resetDataTypes(undefined); // the new data below is inline
@@ -2427,35 +2459,35 @@ export default function VMFormFull({
 
   // The handlers below edit the VM's own user-data volume (name, position and other fields kept)
   const handleCloudInitUserDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    updateTemplateSpec({
-      volumes: ownUserData(
+    updateTemplateSpec(
+      withUserDataVolumes(
         withUserData(resource.spec?.template?.spec?.volumes, source =>
           setDataField(source, 'userData', type, data)
         )
-      ),
-    });
+      )
+    );
   };
 
   const handleCloudInitNetworkDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    updateTemplateSpec({
-      volumes: ownUserData(
+    updateTemplateSpec(
+      withUserDataVolumes(
         withUserData(resource.spec?.template?.spec?.volumes, source =>
           setDataField(source, 'networkData', type, data)
         )
-      ),
-    });
+      )
+    );
   };
 
   const handleIgnitionDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    updateTemplateSpec({
-      volumes: ownUserData(
+    updateTemplateSpec(
+      withUserDataVolumes(
         withUserData(
           resource.spec?.template?.spec?.volumes,
           source => setDataField(source, 'userData', type, data),
           'cloudInitConfigDrive'
         )
-      ),
-    });
+      )
+    );
   };
 
   return (

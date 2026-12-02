@@ -138,9 +138,10 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
       );
     }
     render(<Tracked />);
-    expect(modeChecked('ignition')).toBe(true);
-    fireEvent.click(document.querySelector('input[type="radio"][value="cloudInit"]') as Element);
+    // User data in a Secret is read as cloud-init
     expect(modeChecked('cloudInit')).toBe(true);
+    fireEvent.click(document.querySelector('input[type="radio"][value="ignition"]') as Element);
+    expect(modeChecked('ignition')).toBe(true);
     // No change was written: the volume still uses the Secret
     expect(latest.current).toBeNull();
   });
@@ -186,5 +187,35 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
       'input[type="radio"][value="secret"]'
     )[0] as HTMLInputElement;
     expect(secret.checked).toBe(true);
+  });
+
+  it('typing user data on a VM without a user-data volume also adds its disk', () => {
+    const latest: { current: Record<string, any> | null } = { current: null }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const vm = vmWithConfigDrive({});
+    vm.spec.template.spec.volumes = [];
+    vm.spec.template.spec.domain.devices.disks = [];
+    function Tracked() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const [resource, setResource] = useState<any>(vm);
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Tracked />);
+    fireEvent.change(screen.getAllByPlaceholderText(/cloud-config/i)[0], {
+      target: { value: '#cloud-config\nhostname: a\n' },
+    });
+    const spec = latest.current?.spec.template.spec;
+    expect(spec.volumes).toEqual([
+      { name: 'cloudinitdisk', cloudInitNoCloud: { userData: '#cloud-config\nhostname: a\n' } },
+    ]);
+    expect(spec.domain.devices.disks).toEqual([{ name: 'cloudinitdisk', disk: { bus: 'virtio' } }]);
   });
 });
