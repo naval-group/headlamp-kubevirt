@@ -105,3 +105,16 @@ describe('withSimpleVcpus with a sockets layout (CPU hotplug)', () => {
     });
   });
 });
+
+describe('withSimpleVcpus with hotplug limits', () => {
+  it('uses cores when a socket has several cores, and raises maxSockets when needed', () => {
+    expect(withSimpleVcpus({ cores: 2, sockets: 1, maxSockets: 4 }, 4)).toEqual({
+      cores: 4,
+      maxSockets: 4,
+    });
+    expect(withSimpleVcpus({ sockets: 2, maxSockets: 4 }, 6)).toEqual({
+      sockets: 6,
+      maxSockets: 6,
+    });
+  });
+});

@@ -692,7 +692,9 @@ export default function VMFormFull({
   const enableDownwardMetrics = !!devices?.downwardMetrics;
 
   // Security
-  const enableSmm = !!resource.spec?.template?.spec?.domain?.features?.smm?.enabled;
+  // smm: {} means on (enabled defaults to true)
+  const smmFeature = resource.spec?.template?.spec?.domain?.features?.smm;
+  const enableSmm = !!smmFeature && smmFeature.enabled !== false;
 
   // Auto-attach (all default to true when absent)
   const autoGraphics = devices?.autoattachGraphicsDevice !== false;

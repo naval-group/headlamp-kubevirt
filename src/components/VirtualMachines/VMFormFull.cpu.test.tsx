@@ -120,6 +120,13 @@ describe('VMFormFull CPU', { timeout: 15000 }, () => {
     expect(screen.getByText(/Secure Boot is on but SMM is not/)).toBeInTheDocument();
   });
 
+  it('reads smm: {} as SMM on', () => {
+    const start = vm();
+    start.spec.template.spec.domain.features = { smm: {} };
+    render(<VMFormFull resource={start} onChange={() => {}} editMode />);
+    expect(screen.getByLabelText('System Management Mode (SMM)')).toBeChecked();
+  });
+
   it('choosing UEFI with Secure Boot also enables SMM and keeps other features', () => {
     const start = vm();
     start.spec.template.spec.domain.features = { acpi: {} };
