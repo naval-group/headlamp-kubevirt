@@ -26,6 +26,7 @@ import MemoryDumpTab, {
   fsOverheadFor,
   isfPullError,
   isOwnAnalysisPod,
+  previousDumpAction,
   suggestPVCSize,
   waitForDeletion,
 } from './MemoryDumpTab';
@@ -91,6 +92,52 @@ describe('MemoryDumpTab', () => {
     expect(() => rerender(tab())).not.toThrow();
     hotplug = false;
     expect(() => rerender(tab())).not.toThrow();
+  });
+
+  it('releases the previous finished dump, keeping its PVC, before dumping to a new PVC', async () => {
+    let associated = true;
+    const order: string[] = [];
+    handler = (url, opts) => {
+      if (url.endsWith(`/virtualmachines/${VM}`)) {
+        return associated
+          ? { status: { memoryDumpRequest: { claimName: PVC, phase: 'Completed' } } }
+          : { status: {} };
+      }
+      if (url.endsWith('/removememorydump')) {
+        order.push('remove');
+        associated = false;
+        return {};
+      }
+      if (url.endsWith('/persistentvolumeclaims') && opts?.method === 'POST') {
+        order.push('create-pvc');
+        return {};
+      }
+      if (url.endsWith('/memorydump')) {
+        order.push('dump');
+        return {};
+      }
+      return defaultHandler(url);
+    };
+    render(tab());
+    fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Dump$/ }));
+    await waitFor(() => expect(order).toEqual(['remove', 'create-pvc', 'dump']));
+    expect(
+      calls((u, o) => u.includes(`/persistentvolumeclaims/${PVC}`) && o?.method === 'DELETE')
+    ).toBe(0);
+  });
+
+  it('does not start a dump while another one is still running', async () => {
+    handler = url => {
+      if (url.endsWith(`/virtualmachines/${VM}`)) {
+        return { status: { memoryDumpRequest: { claimName: PVC, phase: 'InProgress' } } };
+      }
+      return defaultHandler(url);
+    };
+    render(tab());
+    await waitFor(() => expect(screen.getByRole('button', { name: /New Dump/ })).toBeDisabled());
+    expect(calls((u, o) => u.endsWith('/persistentvolumeclaims') && o?.method === 'POST')).toBe(0);
+    expect(calls(u => u.endsWith('/removememorydump'))).toBe(0);
   });
 
   it('removes the PVC it created when the memorydump request fails, and reports it', async () => {
@@ -380,5 +427,16 @@ describe('kernel symbols', () => {
     expect(isfPullError([{ name: 'other', state: { waiting: { reason: 'ErrImagePull' } } }])).toBe(
       ''
     );
+  });
+});
+
+describe('previousDumpAction', () => {
+  it('releases a finished dump, waits for a running one, ignores none or the same PVC', () => {
+    expect(previousDumpAction(null, 'b')).toBe('none');
+    expect(previousDumpAction({ claimName: 'b', phase: 'Completed' }, 'b')).toBe('none');
+    expect(previousDumpAction({ claimName: 'a', phase: 'Completed' }, 'b')).toBe('release');
+    expect(previousDumpAction({ claimName: 'a', phase: 'Failed' }, 'b')).toBe('release');
+    expect(previousDumpAction({ claimName: 'a', phase: 'InProgress' }, 'b')).toBe('busy');
+    expect(previousDumpAction({ claimName: 'a', phase: 'Dissociating' }, 'b')).toBe('busy');
   });
 });

@@ -67,6 +67,21 @@ interface DumpPVC {
   kernelRelease?: string; // guest kernel when the dump was taken (PVC annotation)
 }
 
+/**
+ * What to do about the dump already associated with the VM before dumping to `newClaim`.
+ * KubeVirt keeps one dump PVC per VM and refuses a dump to another PVC while one is associated.
+ * - 'none': nothing associated, or the same PVC (KubeVirt dumps to it again)
+ * - 'release': a finished dump is associated; remove the association first (the PVC is kept)
+ * - 'busy': a dump or a removal is still running; wait
+ */
+export function previousDumpAction(
+  req: { claimName?: string; phase?: string } | null | undefined,
+  newClaim: string
+): 'none' | 'release' | 'busy' {
+  if (!req?.claimName || req.claimName === newClaim) return 'none';
+  return req.phase === 'Completed' || req.phase === 'Failed' ? 'release' : 'busy';
+}
+
 /** PVC annotation holding the guest kernel at the time of the dump, used to pick the symbols. */
 export const DUMP_KERNEL_ANNOTATION = 'headlamp-kubevirt/kernel-release';
 
@@ -1046,6 +1061,49 @@ export default function MemoryDumpTab({
     }
 
     setLoading(true);
+
+    // Release the previous dump's association first: KubeVirt allows one dump PVC per VM
+    const vmPath = `/apis/kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}`;
+    try {
+      const vm = await ApiProxy.request(vmPath);
+      const prev = vm?.status?.memoryDumpRequest as MemoryDumpRequest | undefined;
+      const action = previousDumpAction(prev, pvcName);
+      if (action === 'busy') {
+        enqueueSnackbar(
+          `The dump to ${prev?.claimName} is still ${
+            prev?.phase || 'running'
+          }; wait for it to finish.`,
+          { variant: 'warning' }
+        );
+        setLoading(false);
+        return;
+      }
+      if (action === 'release') {
+        await ApiProxy.request(
+          `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}/removememorydump`,
+          { method: 'PUT', isJSON: false }
+        );
+        // Wait until KubeVirt has dropped the association (the old PVC and its dump stay)
+        const deadline = Date.now() + 120000;
+        for (;;) {
+          const cur = await ApiProxy.request(vmPath);
+          if (!cur?.status?.memoryDumpRequest) break;
+          if (Date.now() > deadline) {
+            throw new Error(
+              `the previous dump ${prev?.claimName} is still associated after 2 minutes`
+            );
+          }
+          await new Promise(r => setTimeout(r, 2000));
+        }
+        setDumpStatus(null);
+      }
+    } catch (e: unknown) {
+      enqueueSnackbar(`Could not release the previous dump: ${safeError(e, 'releasePrevDump')}`, {
+        variant: 'error',
+      });
+      setLoading(false);
+      return;
+    }
 
     // Only a PVC created here is removed again if the dump request fails;
     // an existing PVC (409) is left alone.
