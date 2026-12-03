@@ -66,6 +66,15 @@ interface DumpPVC {
   activePhase?: string; // InProgress, Completed, Failed
 }
 
+/** The fields of a Kubernetes Event the dump tab reads. */
+interface PvcEvent {
+  type?: string;
+  reason?: string;
+  message?: string;
+  lastTimestamp?: string;
+  eventTime?: string;
+}
+
 function parseMemorySize(mem: string): number {
   const units: Record<string, number> = {
     Ki: 1024,
@@ -608,16 +617,61 @@ export default function MemoryDumpTab({
   // Fetch storage classes
   useEffect(() => {
     ApiProxy.request('/apis/storage.k8s.io/v1/storageclasses')
-      .then((res: { items?: Array<{ metadata: { name: string } }> }) => {
-        const classes = (res?.items || []).map(
-          (sc: { metadata: { name: string } }) => sc.metadata.name
-        );
-        setStorageClasses(classes);
-        const virtSC = classes.find((c: string) => c.includes('virtualization'));
-        setSelectedSC(virtSC || classes[0] || '');
-      })
+      .then(
+        (res: {
+          items?: Array<{ metadata: { name: string; annotations?: Record<string, string> } }>;
+        }) => {
+          const items = res?.items || [];
+          const classes = items.map(sc => sc.metadata.name);
+          setStorageClasses(classes);
+          // The cluster's default class first (the first in the list may be one that cannot
+          // create a volume this small), then a "virtualization" class
+          const defaultSC = items.find(
+            sc =>
+              sc.metadata.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true'
+          )?.metadata.name;
+          const virtSC = classes.find((c: string) => c.includes('virtualization'));
+          setSelectedSC(defaultSC || virtSC || classes[0] || '');
+        }
+      )
       .catch(() => setStorageClasses([]));
   }, []);
+
+  // Why the selected dump's volume is still Pending (e.g. the storage backend refuses it):
+  // the latest warning event of the PVC, shown instead of an endless progress bar
+  const [pvcProblem, setPvcProblem] = useState('');
+  const pendingPvc =
+    dumpPVCs.find(d => d.name === selectedDump && d.phase === 'Pending')?.name || '';
+  useEffect(() => {
+    setPvcProblem('');
+    if (!pendingPvc) return;
+    let cancelled = false;
+    const check = () => {
+      const sel = encodeURIComponent(
+        `involvedObject.kind=PersistentVolumeClaim,involvedObject.name=${pendingPvc}`
+      );
+      ApiProxy.request(`/api/v1/namespaces/${namespace}/events?fieldSelector=${sel}`)
+        .then((res: { items?: PvcEvent[] }) => {
+          if (cancelled) return;
+          const warnings = (res?.items || [])
+            .filter(e => e.type === 'Warning')
+            .sort((a, b) =>
+              String(a.lastTimestamp || a.eventTime || '').localeCompare(
+                String(b.lastTimestamp || b.eventTime || '')
+              )
+            );
+          const last = warnings[warnings.length - 1];
+          setPvcProblem(last ? `${last.reason}: ${last.message}` : '');
+        })
+        .catch(() => {});
+    };
+    check();
+    const id = setInterval(check, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [pendingPvc, namespace]);
 
   // Latest dump status for fetchDumpPVCs. A ref (not a dependency) so that a new
   // status object does not recreate fetchDumpPVCs and re-run the load effect,
@@ -1534,6 +1588,14 @@ export default function MemoryDumpTab({
         </Box>
 
         {dumpIsInProgress && <LinearProgress sx={{ borderRadius: 1, flexShrink: 0 }} />}
+
+        {pvcProblem && selectedDumpPVC.phase === 'Pending' && (
+          <Alert severity="error" sx={{ flexShrink: 0, wordBreak: 'break-word' }}>
+            The dump volume cannot be created, so the dump will not finish. {pvcProblem}
+            <br />
+            Remove this dump and start a new one on another storage class.
+          </Alert>
+        )}
 
         {dumpStatus?.message && selectedDumpPVC.isActive && (
           <Alert severity={dumpIsFailed ? 'error' : 'info'} sx={{ flexShrink: 0 }}>

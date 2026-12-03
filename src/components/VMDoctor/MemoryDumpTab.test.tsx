@@ -231,4 +231,69 @@ describe('analysis pod', () => {
     });
     expect(calls((u, o) => u.endsWith(`/pods/vol3-${PVC}`) && o?.method === 'DELETE')).toBe(0);
   }, 10000);
+
+  describe('MemoryDumpTab volume problems', () => {
+    it('shows why a dump volume stays Pending', async () => {
+      handler = url => {
+        if (url.endsWith(`/virtualmachines/${VM}`)) {
+          return { status: { memoryDumpRequest: { claimName: PVC, phase: 'InProgress' } } };
+        }
+        if (url.endsWith('/persistentvolumeclaims')) {
+          return {
+            items: [
+              {
+                metadata: { name: PVC, creationTimestamp: '2026-01-01T00:00:00Z' },
+                spec: { resources: { requests: { storage: '9Gi' } } },
+                status: { phase: 'Pending' },
+              },
+            ],
+          };
+        }
+        if (url.includes('/events?')) {
+          return {
+            items: [
+              { type: 'Normal', reason: 'Provisioning', message: 'provisioning' },
+              {
+                type: 'Warning',
+                reason: 'ProvisioningFailed',
+                message: 'Volumes of this type must be at least 100GB',
+                lastTimestamp: '2026-01-01T00:01:00Z',
+              },
+            ],
+          };
+        }
+        return defaultHandler(url);
+      };
+      render(tab());
+      expect(
+        await screen.findByText(
+          /ProvisioningFailed: Volumes of this type must be at least 100GB/,
+          {},
+          { timeout: 5000 }
+        )
+      ).toBeInTheDocument();
+    });
+
+    it("picks the cluster's default storage class", async () => {
+      handler = url => {
+        if (url.includes('storageclasses')) {
+          return {
+            items: [
+              { metadata: { name: 'a-large-only' } },
+              {
+                metadata: {
+                  name: 'b-default',
+                  annotations: { 'storageclass.kubernetes.io/is-default-class': 'true' },
+                },
+              },
+            ],
+          };
+        }
+        return defaultHandler(url);
+      };
+      render(tab());
+      fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+      expect(await screen.findByText('b-default')).toBeInTheDocument();
+    });
+  });
 });
