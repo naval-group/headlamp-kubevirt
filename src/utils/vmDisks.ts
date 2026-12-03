@@ -28,7 +28,7 @@ const OS_DISK_NAME = /(^|[-_.])(root|rootdisk|rootfs|boot|bootdisk)([-_.]|$)/;
  * that only contain "root" or "boot" (e.g. "bootstrap-data") are additional disks.
  */
 export function isBootOrCloudInitVolume(volume: Obj, dvts: Obj[] = []): boolean {
-  if (volume?.cloudInitNoCloud || volume?.cloudInitConfigDrive) return true;
+  if (isCloudInitVolume(volume)) return true;
   const name: string = volume?.name || '';
   if (name === 'cloudinitdisk' || name.endsWith('-boot-volume') || OS_DISK_NAME.test(name)) {
     return true;
@@ -38,6 +38,32 @@ export function isBootOrCloudInitVolume(volume: Obj, dvts: Obj[] = []): boolean 
   const dvName = volume?.dataVolume?.name;
   const bootDvt = dvts.find(isBootDvt);
   return !!dvName && bootDvt?.metadata?.name === dvName;
+}
+
+/** A cloud-init volume: edited in the User Data section, not in the disk list. */
+export function isCloudInitVolume(volume: Obj): boolean {
+  return !!(volume?.cloudInitNoCloud || volume?.cloudInitConfigDrive);
+}
+
+/**
+ * The name of the disk the VM boots from: the disk or LUN with the lowest bootOrder, else the
+ * first disk or LUN (KubeVirt boots the disks in order when none has a bootOrder). CD-ROMs are
+ * skipped: an install ISO may boot first, but the OS lives on a disk.
+ */
+export function osDiskName(templateSpec: Obj | undefined): string | undefined {
+  const devices: Obj[] = (templateSpec?.domain?.devices?.disks || []).filter(
+    (d: Obj) => d && d.cdrom === undefined
+  );
+  const ordered = devices.filter(d => typeof d.bootOrder === 'number');
+  if (ordered.length) {
+    return ordered.reduce((a, b) => (b.bootOrder < a.bootOrder ? b : a)).name;
+  }
+  return devices[0]?.name;
+}
+
+/** The PVC behind a volume (a DataVolume's PVC has the DataVolume's name), if any. */
+export function volumePvcName(volume: Obj | undefined): string | undefined {
+  return volume?.dataVolume?.name || volume?.persistentVolumeClaim?.claimName || undefined;
 }
 
 /** Device kinds a disk can have; the form only edits the bus of whichever is set. */

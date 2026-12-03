@@ -49,7 +49,10 @@ import {
   diskStorageChanged,
   dvtsAfterRemovingVolume,
   isBootOrCloudInitVolume,
+  isCloudInitVolume,
+  osDiskName,
   updateDiskDevice,
+  volumePvcName,
   withDvtStorage,
 } from '../../utils/vmDisks';
 import DataSource from '../BootableVolumes/DataSource';
@@ -60,6 +63,7 @@ import CatalogButton from '../DataImportCrons/CatalogButton';
 import ImageCatalogPicker, { CatalogSelection } from '../DataImportCrons/ImageCatalogPicker';
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import NetworkAttachmentDefinition from '../NetworkAttachmentDefinitions/NetworkAttachmentDefinition';
+import ExpandPvcDialog from './ExpandPvcDialog';
 import type { VMArchitecture } from './vmArchitecture';
 import {
   DEFAULT_VM_ARCHITECTURE,
@@ -417,10 +421,12 @@ export default function VMFormFull({
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
 
-    // Parse volumes, excluding the ones shown in the boot and cloud-init sections
+    // Parse volumes, excluding the ones shown in the boot and cloud-init sections. Editing a VM
+    // there is no boot section: every disk is listed, the OS disk too (only cloud-init has its
+    // own section)
     const dvtsForBoot = resource.spec?.dataVolumeTemplates || [];
-    const additionalVolumes = volumes.filter(
-      (v: KubeResourceBuilder) => !isBootOrCloudInitVolume(v, dvtsForBoot)
+    const additionalVolumes = volumes.filter((v: KubeResourceBuilder) =>
+      editMode ? !isCloudInitVolume(v) : !isBootOrCloudInitVolume(v, dvtsForBoot)
     );
 
     return additionalVolumes.map((vol: KubeResourceBuilder) => {
@@ -796,6 +802,8 @@ export default function VMFormFull({
   const [secrets, setSecrets] = useState<string[]>([]);
   const [serviceAccounts, setServiceAccounts] = useState<string[]>([]);
   const [pvcs, setPvcs] = useState<string[]>([]);
+  // Size of each PVC in the namespace (capacity, else requested): an existing disk's real size
+  const [pvcSizes, setPvcSizes] = useState<Record<string, string>>({});
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [volumeSnapshots, setVolumeSnapshots] = useState<string[]>([]);
   const [dataVolumes, setDataVolumes] = useState<string[]>([]);
@@ -885,6 +893,7 @@ export default function VMFormFull({
     // Another namespace: forget the previous namespace's DataVolumes and PVCs until listed again
     setDataVolumes([]);
     setPvcs([]);
+    setPvcSizes({});
     setDvListed(null);
     setPvcListed(null);
 
@@ -946,6 +955,13 @@ export default function VMFormFull({
           const pvcList =
             response?.items?.map((pvc: { metadata: { name: string } }) => pvc.metadata.name) || [];
           setPvcs(pvcList);
+          const sizes: Record<string, string> = {};
+          for (const pvc of (response?.items || []) as KubeResourceBuilder[]) {
+            const size =
+              pvc.status?.capacity?.storage || pvc.spec?.resources?.requests?.storage || '';
+            if (size) sizes[pvc.metadata.name] = size;
+          }
+          setPvcSizes(sizes);
           setPvcListed(true);
         }
       )
@@ -1649,8 +1665,23 @@ export default function VMFormFull({
     return dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName);
   };
   const editedDisk = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex] : undefined;
+  // The disk the VM boots from: listed when editing, its source cannot be changed
+  const osDisk = editMode ? osDiskName(resource.spec?.template?.spec) : undefined;
+  const editedIsOsDisk = !!editedDisk && editedDisk.name === osDisk;
   const lockDiskStorage =
-    !!editedDisk && (diskHasExistingDataVolume(editedDisk) || !!editedDisk.unknownSource);
+    !!editedDisk &&
+    (diskHasExistingDataVolume(editedDisk) || !!editedDisk.unknownSource || editedIsOsDisk);
+  // The existing PVC behind a disk, which can be grown (editing a VM only)
+  const diskPvc = (disk: AdditionalDisk | undefined) => {
+    if (!editMode || !disk) return undefined;
+    const volume = (resource.spec?.template?.spec?.volumes || []).find(
+      (v: KubeResourceBuilder) => v.name === disk.name
+    );
+    const name = volumePvcName(volume);
+    return name && pvcs.includes(name) ? name : undefined;
+  };
+  const editedDiskPvc = diskPvc(editedDisk);
+  const [expandPvc, setExpandPvc] = useState<{ pvc: string; disk: string } | null>(null);
 
   const startEditDisk = (index: number) => {
     setDiskFormData({ ...currentAdditionalDisks[index] });
@@ -1682,7 +1713,12 @@ export default function VMFormFull({
       return;
     }
     // Names like "root" or "boot" are kept for the OS disk and hidden from this list
-    if (diskFormData.name !== editedName && isBootOrCloudInitVolume({ name: diskFormData.name })) {
+    // (creating a VM only: editing one, every disk is listed)
+    if (
+      !editMode &&
+      diskFormData.name !== editedName &&
+      isBootOrCloudInitVolume({ name: diskFormData.name })
+    ) {
       enqueueSnackbar(`"${diskFormData.name}" is reserved for the OS disk`, { variant: 'error' });
       return;
     }
@@ -3614,7 +3650,7 @@ export default function VMFormFull({
               </TableRow>
 
               {/* Root Disk (bootable) — shown when any boot DVT exists */}
-              {bootDvt && (
+              {bootDvt && !editMode && (
                 <TableRow>
                   <TableCell>
                     <Typography variant="body2">rootdisk (bootable)</Typography>
@@ -3675,16 +3711,29 @@ export default function VMFormFull({
                 .map(({ disk, index }) => (
                   <TableRow key={disk.name}>
                     <TableCell>
-                      <Typography variant="body2">{disk.name}</Typography>
+                      <Typography variant="body2" component="span">
+                        {disk.name}
+                      </Typography>
+                      {disk.name === osDisk && (
+                        <Chip label="OS disk" size="small" color="primary" sx={{ ml: 1 }} />
+                      )}
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">{getSourceTypeLabel(disk.sourceType)}</Typography>
                     </TableCell>
                     <TableCell>
-                      <Typography variant="body2">{disk.size || '-'}</Typography>
+                      <Typography variant="body2">
+                        {(diskPvc(disk) && pvcSizes[diskPvc(disk) as string]) || disk.size || '-'}
+                      </Typography>
                     </TableCell>
                     <TableCell>
-                      <Typography variant="body2">Disk</Typography>
+                      <Typography variant="body2">
+                        {disk.deviceKind === 'lun'
+                          ? 'LUN'
+                          : disk.deviceKind === 'cdrom'
+                          ? 'CD-ROM'
+                          : 'Disk'}
+                      </Typography>
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">{disk.bus}</Typography>
@@ -3696,13 +3745,37 @@ export default function VMFormFull({
                       <IconButton size="small" onClick={() => startEditDisk(index)}>
                         <Icon icon="mdi:pencil" />
                       </IconButton>
-                      <IconButton
-                        size="small"
-                        onClick={() => removeDisk(index)}
-                        disabled={showDiskForm}
-                      >
-                        <Icon icon="mdi:delete" />
-                      </IconButton>
+                      {diskPvc(disk) && (
+                        <Tooltip title="Expand disk (grows its PVC)">
+                          <IconButton
+                            size="small"
+                            aria-label="Expand disk"
+                            onClick={() =>
+                              setExpandPvc({ pvc: diskPvc(disk) as string, disk: disk.name })
+                            }
+                          >
+                            <Icon icon="mdi:resize" />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+                      {disk.name === osDisk ? (
+                        <Tooltip title="The OS disk cannot be removed here (use the YAML editor)">
+                          <span>
+                            <IconButton size="small" disabled aria-label="Remove disk">
+                              <Icon icon="mdi:delete" />
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                      ) : (
+                        <IconButton
+                          size="small"
+                          onClick={() => removeDisk(index)}
+                          disabled={showDiskForm}
+                          aria-label="Remove disk"
+                        >
+                          <Icon icon="mdi:delete" />
+                        </IconButton>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -3719,6 +3792,18 @@ export default function VMFormFull({
           >
             Add Disk
           </Button>
+
+          {expandPvc && (
+            <ExpandPvcDialog
+              open
+              namespace={namespace}
+              pvcName={expandPvc.pvc}
+              diskName={expandPvc.disk}
+              isOsDisk={expandPvc.disk === osDisk}
+              onClose={() => setExpandPvc(null)}
+              onExpanded={size => setPvcSizes(prev => ({ ...prev, [expandPvc.pvc]: size }))}
+            />
+          )}
 
           {/* Disk Add/Edit Form */}
           {showDiskForm && (
@@ -3759,14 +3844,37 @@ export default function VMFormFull({
               <Grid container spacing={2}>
                 {lockDiskStorage && (
                   <Grid item xs={12}>
-                    <Alert severity="info">
-                      {editedDisk?.unknownSource && !diskHasExistingDataVolume(editedDisk)
+                    <Alert
+                      severity="info"
+                      action={
+                        editedDiskPvc ? (
+                          <Button
+                            size="small"
+                            color="inherit"
+                            startIcon={<Icon icon="mdi:resize" />}
+                            onClick={() =>
+                              setExpandPvc({ pvc: editedDiskPvc, disk: editedDisk?.name || '' })
+                            }
+                          >
+                            Expand…
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {editedIsOsDisk
+                        ? 'This is the OS disk'
+                        : editedDisk?.unknownSource && !diskHasExistingDataVolume(editedDisk)
                         ? "The form cannot edit this disk's DataVolume source"
                         : dvListed && pvcListed
                         ? "This disk's DataVolume already exists"
                         : "Could not check whether this disk's DataVolume exists"}
-                      , so its source, size and storage settings cannot be changed here. To grow it,
-                      expand its PVC. To use another source, remove the disk and add a new one.
+                      , so its source and storage settings cannot be changed here.{' '}
+                      {editedDiskPvc
+                        ? 'To grow it, use Expand (changes its PVC at once).'
+                        : 'To grow it, expand its PVC.'}{' '}
+                      {editedIsOsDisk
+                        ? 'The interface (bus) can be changed.'
+                        : 'To use another source, remove the disk and add a new one.'}
                     </Alert>
                   </Grid>
                 )}
@@ -4352,6 +4460,17 @@ export default function VMFormFull({
                     </Select>
                   </FormControl>
                 </Grid>
+                {editMode && editedDisk && diskFormData.bus !== editedDisk.bus && (
+                  <Grid item xs={12}>
+                    <Alert severity="warning">
+                      The guest will see this disk on a {diskFormData.bus.toUpperCase()} controller
+                      after the next start. It needs a driver for that bus (Windows: install the
+                      virtio drivers before moving a disk to VirtIO), and names like /dev/vda or
+                      /dev/sda change, so fstab entries that use them may break.
+                      {editedIsOsDisk && ' If the driver is missing, the VM will not boot.'}
+                    </Alert>
+                  </Grid>
+                )}
 
                 {/* Storage-related fields for types that create new storage */}
                 {['blank', 'snapshot', 'clone', 'dataVolume'].includes(diskFormData.sourceType) && (

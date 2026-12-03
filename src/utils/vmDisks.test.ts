@@ -4,7 +4,9 @@ import {
   diskStorageChanged,
   dvtsAfterRemovingVolume,
   isBootOrCloudInitVolume,
+  osDiskName,
   updateDiskDevice,
+  volumePvcName,
   withDvtStorage,
 } from './vmDisks';
 
@@ -150,5 +152,42 @@ describe('withDvtStorage', () => {
       source: { blank: {} },
       pvc: { resources: { requests: { storage: '60Gi' } } },
     });
+  });
+});
+
+describe('osDiskName', () => {
+  const spec = (disks: Record<string, unknown>[]) => ({ domain: { devices: { disks } } });
+  it('is the disk or LUN with the lowest boot order, not a CD-ROM', () => {
+    expect(
+      osDiskName(
+        spec([
+          { name: 'iso', cdrom: {}, bootOrder: 1 },
+          { name: 'data', disk: {}, bootOrder: 3 },
+          { name: 'sys', disk: {}, bootOrder: 2 },
+        ])
+      )
+    ).toBe('sys');
+  });
+  it('is the first disk when none has a boot order', () => {
+    expect(
+      osDiskName(
+        spec([
+          { name: 'iso', cdrom: {} },
+          { name: 'a', disk: {} },
+          { name: 'b', lun: {} },
+        ])
+      )
+    ).toBe('a');
+  });
+  it('is undefined without disks', () => {
+    expect(osDiskName(undefined)).toBeUndefined();
+  });
+});
+
+describe('volumePvcName', () => {
+  it('is the DataVolume or PVC claim name', () => {
+    expect(volumePvcName({ name: 'x', dataVolume: { name: 'dv' } })).toBe('dv');
+    expect(volumePvcName({ name: 'x', persistentVolumeClaim: { claimName: 'c' } })).toBe('c');
+    expect(volumePvcName({ name: 'x', emptyDisk: {} })).toBeUndefined();
   });
 });

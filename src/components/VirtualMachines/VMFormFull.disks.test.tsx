@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -12,16 +13,34 @@ const listsLoaded = () => act(() => new Promise(r => setTimeout(r, 0)));
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   // The namespace has the DataVolume of the VM's "scratch" disk
   ApiProxy: {
-    request: vi.fn((url: string) =>
-      listingFails.value && url.includes('/datavolumes')
-        ? Promise.reject(new Error('forbidden'))
-        : Promise.resolve({
-            // vm-a-disk-3 was left in the namespace by a removed disk
-            items: url.includes('/datavolumes')
-              ? [{ metadata: { name: 'vm-a-scratch' } }, { metadata: { name: 'vm-a-disk-3' } }]
-              : [],
-          })
-    ),
+    request: vi.fn((url: string, opts?: { method?: string }) => {
+      if (listingFails.value && url.includes('/datavolumes')) {
+        return Promise.reject(new Error('forbidden'));
+      }
+      // PVC "r" (the OS disk in some tests): 30Gi on an expandable storage class
+      if (url.endsWith('/persistentvolumeclaims/r')) {
+        return Promise.resolve(
+          opts?.method === 'PATCH'
+            ? {}
+            : {
+                metadata: { name: 'r' },
+                spec: { storageClassName: 'fast', resources: { requests: { storage: '30Gi' } } },
+                status: { capacity: { storage: '30Gi' } },
+              }
+        );
+      }
+      if (url.endsWith('/storageclasses/fast')) {
+        return Promise.resolve({ metadata: { name: 'fast' }, allowVolumeExpansion: true });
+      }
+      return Promise.resolve({
+        // vm-a-disk-3 was left in the namespace by a removed disk
+        items: url.includes('/datavolumes')
+          ? [{ metadata: { name: 'vm-a-scratch' } }, { metadata: { name: 'vm-a-disk-3' } }]
+          : url.includes('/persistentvolumeclaims')
+          ? [{ metadata: { name: 'r' }, status: { capacity: { storage: '30Gi' } } }]
+          : [],
+      });
+    }),
   },
   K8s: { useCluster: () => 'site-a' },
 }));
@@ -136,15 +155,82 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(spec.dataVolumeTemplates).toBeUndefined();
   });
 
-  it('keeps the VM own OS disk (<vm>-root) out of the list, so it cannot be removed', () => {
+  /** vm-a with its OS disk "vm-a-root" (PVC "r", boot order 1). */
+  const vmWithOsDisk = () => {
     const vm = vmWithDisks();
     vm.spec.template.spec.volumes.push({
       name: 'vm-a-root',
       persistentVolumeClaim: { claimName: 'r' },
     });
-    vm.spec.template.spec.domain.devices.disks.push({ name: 'vm-a-root', disk: { bus: 'virtio' } });
-    renderForm(vm);
+    vm.spec.template.spec.domain.devices.disks.push({
+      name: 'vm-a-root',
+      disk: { bus: 'virtio' },
+      bootOrder: 1,
+    });
+    return vm;
+  };
+
+  it('editing a VM lists the OS disk, marked, and it cannot be removed', async () => {
+    renderForm(vmWithOsDisk());
+    await listsLoaded();
+    const row = screen.getByText('vm-a-root').closest('tr') as HTMLElement;
+    expect(within(row).getByText('OS disk')).toBeInTheDocument();
+    expect(within(row).getByLabelText('Remove disk')).toBeDisabled();
+    // its real size, from the PVC
+    expect(within(row).getByText('30Gi')).toBeInTheDocument();
+  });
+
+  it('creating a VM keeps an OS-disk-named volume out of the list (it is the boot section)', () => {
+    renderForm(vmWithOsDisk(), false);
     expect(screen.queryByText('vm-a-root')).not.toBeInTheDocument();
+  });
+
+  it('the OS disk bus can be changed, with a warning; nothing else changes', async () => {
+    const vm = vmWithOsDisk();
+    const latest = renderForm(vm);
+    await listsLoaded();
+    fireEvent.click(rowButtons('vm-a-root')[0]); // pencil
+    expect(screen.getByText(/This is the OS disk/)).toBeInTheDocument();
+    const editCard = screen.getByText('Edit Disk').closest('.MuiCard-root') as HTMLElement;
+    fireEvent.mouseDown(within(editCard).getByText('VirtIO'));
+    fireEvent.click(await screen.findByRole('option', { name: 'SCSI' }));
+    expect(screen.getByText(/the VM will not boot/)).toBeInTheDocument();
+    fireEvent.click(within(editCard).getByText('Save').closest('button') as HTMLElement);
+    const spec = latest.current.spec.template.spec;
+    expect(spec.domain.devices.disks.find((d: Resource) => d.name === 'vm-a-root')).toEqual({
+      name: 'vm-a-root',
+      disk: { bus: 'scsi' },
+      bootOrder: 1,
+    });
+    expect(spec.volumes).toEqual(vm.spec.template.spec.volumes);
+  });
+
+  it('Expand grows the PVC of an existing disk, larger sizes only', async () => {
+    const request = vi.mocked(ApiProxy.request);
+    const latest = renderForm(vmWithOsDisk());
+    const before = latest.current;
+    await listsLoaded();
+    fireEvent.click(screen.getByLabelText('Expand disk'));
+    const size = await screen.findByLabelText('New size');
+    await screen.findByText(/requested/);
+    fireEvent.change(size, { target: { value: '20Gi' } });
+    expect(screen.getByText(/disks can only grow/)).toBeInTheDocument();
+    fireEvent.change(size, { target: { value: '40Gi' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Expand' }));
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const patch = request.mock.calls.find(
+      ([url, o]: any[]) =>
+        String(url).endsWith('/persistentvolumeclaims/r') && o?.method === 'PATCH'
+    ) as any[] | undefined; // eslint-disable-line @typescript-eslint/no-explicit-any
+    expect(patch?.[0]).toBe('/api/v1/namespaces/tenant-a/persistentvolumeclaims/r');
+    expect(JSON.parse(patch?.[1].body)).toEqual({
+      spec: { resources: { requests: { storage: '40Gi' } } },
+    });
+    // The VM itself is not changed
+    expect(latest.current).toBe(before);
+    expect(screen.getByText('40Gi')).toBeInTheDocument();
   });
 
   it('a disk whose DataVolume exists shows that its source and size cannot be changed', async () => {
@@ -355,8 +441,8 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(devices.disks.map((d: Resource) => d.name)).toContain('shared');
   });
 
-  it('refuses a disk name reserved for the OS disk', () => {
-    const latest = renderForm(vmWithDisks());
+  it('creating a VM, refuses a disk name reserved for the OS disk', () => {
+    const latest = renderForm(vmWithDisks(), false);
     const before = latest.current;
     fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
     fireEvent.change(screen.getByDisplayValue(/^disk-/), { target: { value: 'boot' } });
