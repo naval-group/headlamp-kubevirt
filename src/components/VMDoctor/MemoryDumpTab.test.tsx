@@ -20,8 +20,11 @@ vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
 
 import { defaultForensicSettings } from '../../utils/pluginSettings';
 import MemoryDumpTab, {
+  analysisKernel,
   buildAnalysisPod,
+  fetchLiveKernel,
   fsOverheadFor,
+  isfPullError,
   isOwnAnalysisPod,
   suggestPVCSize,
   waitForDeletion,
@@ -341,5 +344,41 @@ describe('analysis pod', () => {
       fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
       expect(await screen.findByText('b-default')).toBeInTheDocument();
     });
+  });
+});
+
+describe('kernel symbols', () => {
+  it('reads the live kernel from the guest agent, not the VMI status', async () => {
+    handler = url =>
+      url.endsWith('/virtualmachineinstances/vm1/guestosinfo')
+        ? { os: { kernelRelease: '6.8.0-110-generic' } }
+        : {};
+    expect(await fetchLiveKernel(NS, 'vm1')).toBe('6.8.0-110-generic');
+    handler = () => {
+      throw new Error('503');
+    };
+    expect(await fetchLiveKernel(NS, 'vm1')).toBeUndefined();
+  });
+
+  it('prefers the kernel recorded with the dump, then the live one, then the status', () => {
+    expect(analysisKernel({ kernelRelease: 'a' }, 'b', 'c')).toBe('a');
+    expect(analysisKernel({}, 'b', 'c')).toBe('b');
+    expect(analysisKernel(undefined, undefined, 'c')).toBe('c');
+    expect(analysisKernel(undefined, undefined, undefined)).toBeUndefined();
+  });
+
+  it('reports a symbols image that cannot be pulled, and nothing else', () => {
+    const img = 'ghcr.io/x/isf:6.8.0-147-generic-busybox';
+    expect(
+      isfPullError([
+        { name: 'isf-init', image: img, state: { waiting: { reason: 'ImagePullBackOff' } } },
+      ])
+    ).toContain(img);
+    expect(
+      isfPullError([{ name: 'isf-init', state: { waiting: { reason: 'PodInitializing' } } }])
+    ).toBe('');
+    expect(isfPullError([{ name: 'other', state: { waiting: { reason: 'ErrImagePull' } } }])).toBe(
+      ''
+    );
   });
 });

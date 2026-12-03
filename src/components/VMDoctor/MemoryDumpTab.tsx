@@ -64,6 +64,55 @@ interface DumpPVC {
   phase: string; // Bound, Pending, etc.
   isActive: boolean; // matches current memoryDumpRequest
   activePhase?: string; // InProgress, Completed, Failed
+  kernelRelease?: string; // guest kernel when the dump was taken (PVC annotation)
+}
+
+/** PVC annotation holding the guest kernel at the time of the dump, used to pick the symbols. */
+export const DUMP_KERNEL_ANNOTATION = 'headlamp-kubevirt/kernel-release';
+
+/**
+ * The kernel the guest runs now, from the guest agent. The VMI status copy
+ * (status.guestOSInfo) is not refreshed after a guest reboots into another kernel.
+ */
+export async function fetchLiveKernel(
+  namespace: string,
+  vmName: string
+): Promise<string | undefined> {
+  try {
+    const info = await ApiProxy.request(
+      `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachineinstances/${vmName}/guestosinfo`
+    );
+    return info?.os?.kernelRelease || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Kernel to load symbols for: the one recorded with the dump, else the guest's current one. */
+export function analysisKernel(
+  dump: { kernelRelease?: string } | undefined,
+  liveKernel: string | undefined,
+  statusKernel: string | undefined
+): string | undefined {
+  return dump?.kernelRelease || liveKernel || statusKernel || undefined;
+}
+
+/** Message when the symbols init container cannot pull its image, else ''. */
+export function isfPullError(
+  initStatuses: Array<{ name?: string; image?: string; state?: { waiting?: { reason?: string } } }>
+): string {
+  const s = initStatuses.find(
+    c =>
+      c?.name === 'isf-init' &&
+      ['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName'].includes(
+        c?.state?.waiting?.reason || ''
+      )
+  );
+  if (!s) return '';
+  return (
+    `No kernel symbols image ${s.image || ''} could be pulled. ` +
+    'It may not exist for this kernel: build one, or change the ISF registry/repository in Settings.'
+  );
 }
 
 /** The fields of a Kubernetes Event the dump tab reads. */
@@ -622,7 +671,22 @@ export default function MemoryDumpTab({
   const vmiPhase = vmiStatusObj?.phase;
   const isRunning = vmiPhase === 'Running';
 
-  const kernelRelease = vmiStatusObj?.guestOSInfo?.kernelRelease;
+  const statusKernel = vmiStatusObj?.guestOSInfo?.kernelRelease;
+  const [liveKernel, setLiveKernel] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!isRunning || !hasAgent) {
+      setLiveKernel(undefined);
+      return;
+    }
+    let cancelled = false;
+    fetchLiveKernel(namespace, vmName).then(k => {
+      if (!cancelled) setLiveKernel(k);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRunning, hasAgent, namespace, vmName, statusKernel]);
+  const kernelRelease = liveKernel || statusKernel;
   const hasKernelInfo = hasAgent && !!kernelRelease;
 
   const vmMemory =
@@ -747,6 +811,7 @@ export default function MemoryDumpTab({
               phase: pvc.status?.phase || 'Unknown',
               isActive,
               activePhase: isActive ? req?.phase : undefined,
+              kernelRelease: pvc.metadata.annotations?.[DUMP_KERNEL_ANNOTATION] || undefined,
             };
           })
           .sort(
@@ -903,6 +968,16 @@ export default function MemoryDumpTab({
           }
           setAnalysisPodDetail(detail);
 
+          const pullError = isfPullError(initStatuses);
+          if (pullError) {
+            clearInterval(interval);
+            pollIntervalRef.current = null;
+            setAnalysisPodStatus('failed');
+            setAnalysisPodDetail(pullError);
+            enqueueSnackbar(pullError, { variant: 'error' });
+            return;
+          }
+
           if (phase === 'Running') {
             clearInterval(interval);
             pollIntervalRef.current = null;
@@ -975,11 +1050,17 @@ export default function MemoryDumpTab({
     // Only a PVC created here is removed again if the dump request fails;
     // an existing PVC (409) is left alone.
     let createdPVC = false;
+    // Record the kernel the guest runs now, so the analysis loads matching symbols later
+    const dumpKernel = (hasAgent && (await fetchLiveKernel(namespace, vmName))) || kernelRelease;
     try {
       const pvc = {
         apiVersion: 'v1',
         kind: 'PersistentVolumeClaim',
-        metadata: { name: pvcName, namespace },
+        metadata: {
+          name: pvcName,
+          namespace,
+          ...(dumpKernel ? { annotations: { [DUMP_KERNEL_ANNOTATION]: dumpKernel } } : {}),
+        },
         spec: {
           accessModes: ['ReadWriteOnce'],
           volumeMode: 'Filesystem',
@@ -1154,6 +1235,10 @@ export default function MemoryDumpTab({
 
     const podName = `vol3-${selectedDump}`;
     setAnalysisPodStatus('creating');
+    const dump = dumpPVCs.find(d => d.name === selectedDump);
+    const live =
+      !dump?.kernelRelease && hasAgent ? await fetchLiveKernel(namespace, vmName) : undefined;
+    const kernel = analysisKernel(dump, live, hasAgent ? kernelRelease : undefined);
 
     const pod = buildAnalysisPod({
       podName,
@@ -1161,7 +1246,7 @@ export default function MemoryDumpTab({
       vmName,
       pvcName: selectedDump,
       forensic: getForensicSettings(),
-      kernelRelease: hasKernelInfo ? kernelRelease : undefined,
+      kernelRelease: kernel,
     });
 
     try {
