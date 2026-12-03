@@ -162,6 +162,72 @@ function checkRoutes(errors: string[], routes: unknown) {
   });
 }
 
+/** One ovs-cni trunk entry: a VLAN ID or a range. */
+export type OvsTrunkEntry = { id: number } | { minID: number; maxID: number };
+
+/**
+ * ovs-cni's trunk list as text, e.g. [{id: 7}, {minID: 20, maxID: 25}] -> "7,20-25".
+ * Returns null when the list has entries the text form cannot show.
+ */
+export function formatOvsTrunk(trunk: unknown): string | null {
+  if (trunk === undefined) return '';
+  if (!Array.isArray(trunk)) return null;
+  const parts: string[] = [];
+  for (const e of trunk) {
+    const keys = isPlainObject(e) ? Object.keys(e).sort().join(',') : '';
+    if (keys === 'id') parts.push(String(e.id));
+    else if (keys === 'maxID,minID') parts.push(`${e.minID}-${e.maxID}`);
+    else return null;
+  }
+  return parts.join(',');
+}
+
+/**
+ * Parse trunk text ("7, 17, 20-25") into ovs-cni's trunk list. Blank = no trunk (undefined).
+ * VLAN IDs are 1-4094; a range needs min <= max.
+ */
+export function parseOvsTrunk(text: string): { trunk?: OvsTrunkEntry[]; error?: string } {
+  const items = text
+    .split(',')
+    .map(t => t.trim())
+    .filter(Boolean);
+  if (!items.length) return {};
+  const trunk: OvsTrunkEntry[] = [];
+  const vlan = (t: string) => (/^\d+$/.test(t) && +t >= 1 && +t <= 4094 ? +t : NaN);
+  for (const item of items) {
+    const range = item.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (range) {
+      const [min, max] = [vlan(range[1]), vlan(range[2])];
+      if (isNaN(min) || isNaN(max) || min > max) {
+        return { error: `"${item}" is not a range of VLAN IDs from 1 to 4094 (low-high)` };
+      }
+      trunk.push({ minID: min, maxID: max });
+    } else {
+      const id = vlan(item);
+      if (isNaN(id)) return { error: `"${item}" is not a VLAN ID from 1 to 4094` };
+      trunk.push({ id });
+    }
+  }
+  return { trunk };
+}
+
+function checkOvsTrunk(errors: string[], trunk: unknown) {
+  if (trunk === undefined) return;
+  const ok =
+    Array.isArray(trunk) &&
+    trunk.every(e =>
+      isPlainObject(e) && 'id' in e
+        ? isIntInRange(e.id, 1, 4094)
+        : isPlainObject(e) &&
+          isIntInRange(e.minID, 1, 4094) &&
+          isIntInRange(e.maxID, 1, 4094) &&
+          (e.minID as number) <= (e.maxID as number)
+    );
+  if (!ok) {
+    errors.push('OVS: trunk VLANs must be VLAN IDs or ranges from 1 to 4094, e.g. 7,17,20-25');
+  }
+}
+
 /**
  * Validate a NetworkAttachmentDefinition built by the form.
  * Returns a list of human-readable problems; an empty list means it can be saved.
@@ -201,6 +267,7 @@ export function validateNAD(resource: KubeResourceBuilder): string[] {
       if (config.vlan !== undefined && !isIntInRange(config.vlan, 0, 4094)) {
         errors.push('OVS: VLAN tag must be a whole number from 0 to 4094');
       }
+      checkOvsTrunk(errors, config.trunk);
       break;
     case 'sriov':
       if (!str(resource?.metadata?.annotations?.[RESOURCE_NAME_ANNOTATION])) {

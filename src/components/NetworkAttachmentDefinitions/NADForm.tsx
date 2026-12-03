@@ -19,7 +19,13 @@ import React, { useMemo } from 'react';
 import useResourceEditor from '../../hooks/useResourceEditor';
 import FormSection from '../common/FormSection';
 import MandatoryTextField from '../common/MandatoryTextField';
-import { parseNADConfig, RESOURCE_NAME_ANNOTATION, validateNAD } from './nadConfig';
+import {
+  formatOvsTrunk,
+  parseNADConfig,
+  parseOvsTrunk,
+  RESOURCE_NAME_ANNOTATION,
+  validateNAD,
+} from './nadConfig';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /** Permissive record type for building Kubernetes resource objects with deep nesting */
@@ -1097,7 +1103,69 @@ function OvsFields({
           helperText="Blank = bridge default"
         />
       </Grid>
+      <Grid item xs={12}>
+        <OvsTrunkField config={config} updateConfig={updateConfig} />
+      </Grid>
     </Grid>
+  );
+}
+
+/**
+ * The OVS port's trunk VLANs as text ("7,17,20-25"). Typed text is kept as is while it is not a
+ * valid list (and then saved as text, which validation refuses); an unchanged list is not
+ * rewritten.
+ */
+function OvsTrunkField({
+  config,
+  updateConfig,
+}: {
+  config: KubeResourceBuilder;
+  updateConfig: (u: KubeResourceBuilder) => void;
+}) {
+  const shown = typeof config.trunk === 'string' ? config.trunk : formatOvsTrunk(config.trunk);
+  const [draft, setDraft] = React.useState(shown ?? '');
+  // The config changed elsewhere (e.g. the Editor tab): show it
+  React.useEffect(() => {
+    if (shown !== null && shown !== draft && typeof config.trunk !== 'string') {
+      const parsed = parseOvsTrunk(draft);
+      if (parsed.error || JSON.stringify(parsed.trunk) !== JSON.stringify(config.trunk)) {
+        setDraft(shown);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(config.trunk)]);
+
+  if (shown === null) {
+    return (
+      <Alert severity="info" variant="outlined">
+        Trunk VLANs: this network's trunk list has entries the form cannot show; edit them in the
+        Editor tab. They are kept as they are.
+      </Alert>
+    );
+  }
+  const { trunk, error } = parseOvsTrunk(draft);
+  return (
+    <TextField
+      fullWidth
+      label="Trunk VLANs"
+      value={draft}
+      onChange={e => {
+        const text = e.target.value;
+        setDraft(text);
+        const parsed = parseOvsTrunk(text);
+        updateConfig({ trunk: parsed.error ? text : parsed.trunk });
+      }}
+      error={!!error}
+      helperText={
+        error ||
+        (trunk
+          ? `${trunk.length} entr${
+              trunk.length === 1 ? 'y' : 'ies'
+            }. VLAN IDs and ranges, e.g. 7,17,20-25 or 1-4094`
+          : 'VLAN IDs and ranges the port accepts tagged, e.g. 7,17,20-25 or 1-4094. Blank = no trunk. Usually leave VLAN Tag blank when trunking')
+      }
+      placeholder="7,17,20-25"
+    />
   );
 }
 

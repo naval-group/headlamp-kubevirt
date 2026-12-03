@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatOvsTrunk,
   isCIDR,
   isIP,
   parseNADConfig,
+  parseOvsTrunk,
   RESOURCE_NAME_ANNOTATION,
   validateNAD,
   validateNADForDialog,
@@ -144,5 +146,36 @@ describe('validateNAD', () => {
     expect(validateNADForDialog(nad({ type: 'vlan' }))).toBe(
       'VLAN: master interface is required (+1 more)'
     );
+  });
+});
+
+describe('OVS trunk', () => {
+  it('formats and parses IDs and ranges', () => {
+    const trunk = [{ id: 7 }, { id: 17 }, { minID: 20, maxID: 25 }];
+    expect(formatOvsTrunk(trunk)).toBe('7,17,20-25');
+    expect(parseOvsTrunk(' 7, 17 ,20 - 25 ')).toEqual({ trunk });
+    expect(formatOvsTrunk([{ minID: 1, maxID: 4094 }])).toBe('1-4094');
+    expect(formatOvsTrunk(undefined)).toBe('');
+    expect(parseOvsTrunk('')).toEqual({});
+  });
+
+  it('refuses IDs out of 1-4094 and reversed ranges', () => {
+    expect(parseOvsTrunk('0').error).toMatch(/not a VLAN ID/);
+    expect(parseOvsTrunk('4095').error).toMatch(/not a VLAN ID/);
+    expect(parseOvsTrunk('30-20').error).toMatch(/not a range/);
+    expect(parseOvsTrunk('7,abc').error).toMatch(/"abc"/);
+  });
+
+  it('cannot show entries with other keys', () => {
+    expect(formatOvsTrunk([{ id: 7, extra: 1 }])).toBeNull();
+  });
+
+  it('validateNAD checks the trunk list', () => {
+    const ovs = (trunk: any) => nad({ cniVersion: '0.4.0', type: 'ovs', bridge: 'br1', trunk });
+    expect(validateNAD(ovs([{ id: 7 }, { minID: 1, maxID: 4094 }]))).toEqual([]);
+    expect(validateNAD(ovs('7,abc'))).toEqual([
+      'OVS: trunk VLANs must be VLAN IDs or ranges from 1 to 4094, e.g. 7,17,20-25',
+    ]);
+    expect(validateNAD(ovs([{ minID: 30, maxID: 20 }]))).toHaveLength(1);
   });
 });

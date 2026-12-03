@@ -670,6 +670,33 @@ describe('NADForm', () => {
       expect(screen.getByLabelText('MTU')).toBeInTheDocument();
     });
 
+    it('shows and edits OVS trunk VLANs; other fields leave the trunk untouched', () => {
+      const onChange = vi.fn();
+      const trunk = [{ id: 7 }, { minID: 20, maxID: 25 }];
+      const { rerender } = render(
+        <NADForm resource={makeNAD({ type: 'ovs', bridge: 'br1', trunk })} onChange={onChange} />
+      );
+      const field = screen.getByLabelText('Trunk VLANs') as HTMLInputElement;
+      expect(field.value).toBe('7,20-25');
+
+      fireEvent.change(screen.getByLabelText('MTU'), { target: { value: '1508' } });
+      expect(getConfig(onChange.mock.calls[0][0]).trunk).toEqual(trunk);
+
+      fireEvent.change(field, { target: { value: '7,20-25,100' } });
+      expect(getConfig(onChange.mock.calls[1][0]).trunk).toEqual([...trunk, { id: 100 }]);
+
+      fireEvent.change(field, { target: { value: '7,5000' } });
+      expect(screen.getByText(/"5000" is not a VLAN ID/)).toBeInTheDocument();
+      const bad = onChange.mock.calls[2][0];
+      rerender(<NADForm resource={bad} onChange={onChange} showErrors />);
+      expect(screen.getAllByText(/trunk VLANs must be VLAN IDs or ranges/).length).toBeGreaterThan(
+        0
+      );
+
+      fireEvent.change(screen.getByLabelText('Trunk VLANs'), { target: { value: '' } });
+      expect(getConfig(onChange.mock.calls.at(-1)[0]).trunk).toBeUndefined();
+    });
+
     it('writes the resourceName annotation for SR-IOV', () => {
       const onChange = vi.fn();
       render(<NADForm resource={makeNAD({ type: 'sriov' })} onChange={onChange} />);
