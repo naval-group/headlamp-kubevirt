@@ -12,7 +12,9 @@ vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   ApiProxy: { request: (url: string, opts?: any) => request(url, opts) },
 }));
 let hotplug = true;
-vi.mock('../../utils/featureGates', () => ({ isFeatureGateEnabled: () => hotplug }));
+vi.mock('../../utils/featureGates', () => ({
+  memoryDumpGates: () => ({ enabled: hotplug, gates: ['UtilityVolumes'] }),
+}));
 vi.mock('./PodExecTerminal', () => ({ default: () => null }));
 vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
 
@@ -76,10 +78,10 @@ describe('MemoryDumpTab', () => {
     expect(calls(u => u.endsWith('/persistentvolumeclaims'))).toBe(1);
   });
 
-  it('keeps a stable hook order when the HotplugVolumes gate changes', async () => {
+  it('keeps a stable hook order when the memory-dump gate changes', async () => {
     hotplug = false;
     const { rerender, getByText } = render(tab());
-    expect(getByText(/HotplugVolumes/)).toBeInTheDocument();
+    expect(getByText('UtilityVolumes')).toBeInTheDocument();
     hotplug = true;
     expect(() => rerender(tab())).not.toThrow();
     hotplug = false;

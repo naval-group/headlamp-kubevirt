@@ -20,7 +20,7 @@ import {
 } from '@mui/material';
 import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { isFeatureGateEnabled } from '../../utils/featureGates';
+import { memoryDumpGates } from '../../utils/featureGates';
 import { ForensicSettings, getForensicSettings } from '../../utils/pluginSettings';
 import { isValidK8sName, safeError } from '../../utils/sanitize';
 import { getDumpPhaseColor, getDumpPhaseIcon, getPVCPhaseColor } from '../../utils/statusColors';
@@ -588,7 +588,8 @@ export default function MemoryDumpTab({
     'disconnected'
   );
 
-  const hotplugEnabled = isFeatureGateEnabled('HotplugVolumes');
+  const dumpGates = memoryDumpGates();
+  const hotplugEnabled = dumpGates.enabled;
   const vmiStatusObj = vmiData?.status as
     | { phase?: string; guestOSInfo?: { kernelRelease?: string } }
     | undefined;
@@ -1197,8 +1198,14 @@ export default function MemoryDumpTab({
   if (!hotplugEnabled) {
     return (
       <Alert severity="warning" icon={<Icon icon="mdi:memory" />}>
-        Memory Dump requires the <strong>HotplugVolumes</strong> feature gate to be enabled in
-        KubeVirt configuration.
+        Memory Dump requires the{' '}
+        {dumpGates.gates.map((g, i) => (
+          <React.Fragment key={g}>
+            {i > 0 && ' or '}
+            <strong>{g}</strong>
+          </React.Fragment>
+        ))}{' '}
+        feature gate to be enabled in the KubeVirt configuration.
       </Alert>
     );
   }
