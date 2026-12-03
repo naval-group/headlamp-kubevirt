@@ -93,12 +93,29 @@ function parseMemorySize(mem: string): number {
   return Math.ceil(value * (units[unit] || 1));
 }
 
-function suggestPVCSize(vmMemory: string): string {
-  const memBytes = parseMemorySize(vmMemory);
+/**
+ * The smallest dump PVC KubeVirt accepts: the VMI's memory request + 100Mi, plus CDI's filesystem
+ * overhead for the storage class (KubeVirt's CalcExpectedSize and GetSizeIncludingFSOverhead),
+ * rounded up to whole Gi.
+ */
+export function suggestPVCSize(memoryRequest: string, fsOverhead: number): string {
+  const memBytes = parseMemorySize(memoryRequest);
   const overhead = 100 * 1024 * 1024;
-  const total = Math.ceil((memBytes + overhead) * 1.05);
+  const total = Math.ceil((memBytes + overhead) * (1 + fsOverhead));
   const giB = Math.ceil(total / 1024 ** 3);
   return `${giB}Gi`;
+}
+
+/** CDI's filesystem overhead for a storage class ("0.25" = 25%); CDI's default is 0.055. */
+export function fsOverheadFor(
+  cdiOverhead: { global?: string; storageClass?: Record<string, string> } | null | undefined,
+  storageClass: string
+): number {
+  // Not readable (users limited to a namespace): assume a large overhead rather than a dump
+  // KubeVirt refuses
+  if (!cdiOverhead) return 0.25;
+  const v = parseFloat(cdiOverhead.storageClass?.[storageClass] ?? cdiOverhead.global ?? '0.055');
+  return isNaN(v) ? 0.055 : v;
 }
 
 function CopyableCommand({ command, label }: { command: string; label?: string }) {
@@ -612,14 +629,34 @@ export default function MemoryDumpTab({
     vmItem?.jsonData?.spec?.template?.spec?.domain?.memory?.guest ||
     vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
     '0';
-  const suggestedSize = suggestPVCSize(vmMemory);
+  // KubeVirt sizes the dump from the running VMI's memory request
+  const memoryRequest =
+    (vmiData?.spec as { domain?: { resources?: { requests?: { memory?: string } } } } | undefined)
+      ?.domain?.resources?.requests?.memory ||
+    vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
+    vmMemory;
+  const [cdiOverhead, setCdiOverhead] = useState<
+    { global?: string; storageClass?: Record<string, string> } | null | undefined
+  >(undefined);
+  useEffect(() => {
+    ApiProxy.request('/apis/cdi.kubevirt.io/v1beta1/cdiconfigs/config')
+      .then((c: { status?: { filesystemOverhead?: { global?: string } } }) =>
+        setCdiOverhead(c?.status?.filesystemOverhead || {})
+      )
+      .catch(() => setCdiOverhead(null));
+  }, []);
+
+  const fsOverhead = fsOverheadFor(cdiOverhead, selectedSC);
+  const suggestedSize = suggestPVCSize(memoryRequest, fsOverhead);
   // A larger size can be typed, e.g. for storage classes with a minimum volume size
   const [customSize, setCustomSize] = useState('');
   const dumpSize = customSize.trim() || suggestedSize;
   const dumpSizeError = !/^\d+(\.\d+)?(Ki|Mi|Gi|Ti)$/.test(dumpSize)
     ? 'Use a size like 16Gi or 100Gi'
     : parseMemorySize(dumpSize) < parseMemorySize(suggestedSize)
-    ? `At least ${suggestedSize} (guest memory + overhead)`
+    ? `At least ${suggestedSize} (memory + 100Mi + ${Math.round(
+        fsOverhead * 100
+      )}% filesystem overhead of the storage class)`
     : '';
 
   // Fetch storage classes

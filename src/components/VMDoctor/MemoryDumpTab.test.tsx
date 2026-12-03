@@ -21,7 +21,9 @@ vi.mock('../VirtualMachines/VirtualMachine', () => ({ default: class {} }));
 import { defaultForensicSettings } from '../../utils/pluginSettings';
 import MemoryDumpTab, {
   buildAnalysisPod,
+  fsOverheadFor,
   isOwnAnalysisPod,
+  suggestPVCSize,
   waitForDeletion,
 } from './MemoryDumpTab';
 
@@ -231,6 +233,21 @@ describe('analysis pod', () => {
     });
     expect(calls((u, o) => u.endsWith(`/pods/vol3-${PVC}`) && o?.method === 'DELETE')).toBe(0);
   }, 10000);
+
+  describe('dump PVC size (as KubeVirt checks it)', () => {
+    it('is memory request + 100Mi + the storage class filesystem overhead, in whole Gi', () => {
+      // 8Gi VM on a class with 25% overhead -> KubeVirt wants 10365Mi
+      expect(suggestPVCSize('8Gi', 0.25)).toBe('11Gi');
+      expect(suggestPVCSize('8Gi', 0.06)).toBe('9Gi');
+    });
+    it('takes the class overhead, else the global one, else a safe 25%', () => {
+      const cdi = { global: '0.06', storageClass: { flexvol: '0.25' } };
+      expect(fsOverheadFor(cdi, 'flexvol')).toBe(0.25);
+      expect(fsOverheadFor(cdi, 'other')).toBe(0.06);
+      expect(fsOverheadFor({}, 'x')).toBe(0.055);
+      expect(fsOverheadFor(null, 'x')).toBe(0.25);
+    });
+  });
 
   describe('MemoryDumpTab volume problems', () => {
     it('shows why a dump volume stays Pending', async () => {
