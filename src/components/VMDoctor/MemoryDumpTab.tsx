@@ -613,6 +613,14 @@ export default function MemoryDumpTab({
     vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
     '0';
   const suggestedSize = suggestPVCSize(vmMemory);
+  // A larger size can be typed, e.g. for storage classes with a minimum volume size
+  const [customSize, setCustomSize] = useState('');
+  const dumpSize = customSize.trim() || suggestedSize;
+  const dumpSizeError = !/^\d+(\.\d+)?(Ki|Mi|Gi|Ti)$/.test(dumpSize)
+    ? 'Use a size like 16Gi or 100Gi'
+    : parseMemorySize(dumpSize) < parseMemorySize(suggestedSize)
+    ? `At least ${suggestedSize} (guest memory + overhead)`
+    : '';
 
   // Fetch storage classes
   useEffect(() => {
@@ -914,6 +922,10 @@ export default function MemoryDumpTab({
       enqueueSnackbar('PVC name is required', { variant: 'warning' });
       return;
     }
+    if (dumpSizeError) {
+      enqueueSnackbar(`PVC size: ${dumpSizeError}`, { variant: 'warning' });
+      return;
+    }
     if (!isValidK8sName(pvcName.trim())) {
       enqueueSnackbar('PVC name must be lowercase alphanumeric with hyphens/dots only', {
         variant: 'warning',
@@ -934,7 +946,7 @@ export default function MemoryDumpTab({
         spec: {
           accessModes: ['ReadWriteOnce'],
           volumeMode: 'Filesystem',
-          resources: { requests: { storage: suggestedSize } },
+          resources: { requests: { storage: dumpSize } },
           ...(selectedSC ? { storageClassName: selectedSC } : {}),
         },
       };
@@ -1593,7 +1605,8 @@ export default function MemoryDumpTab({
           <Alert severity="error" sx={{ flexShrink: 0, wordBreak: 'break-word' }}>
             The dump volume cannot be created, so the dump will not finish. {pvcProblem}
             <br />
-            Remove this dump and start a new one on another storage class.
+            Remove this dump and start a new one with a larger PVC Size (e.g. the class minimum) or
+            on another storage class.
           </Alert>
         )}
 
@@ -2261,7 +2274,7 @@ export default function MemoryDumpTab({
                 />
                 <Chip
                   icon={<Icon icon="mdi:harddisk" width={12} />}
-                  label={`PVC: ${suggestedSize}`}
+                  label={`PVC: ${dumpSize}`}
                   size="small"
                   variant="outlined"
                   sx={{ fontSize: '0.65rem', height: 20, '& .MuiChip-label': { px: 0.5 } }}
@@ -2286,6 +2299,23 @@ export default function MemoryDumpTab({
                 InputProps={{ sx: { fontFamily: 'monospace', fontSize: '0.75rem' } }}
                 InputLabelProps={{ sx: { fontSize: '0.8rem' } }}
               />
+              <TextField
+                label="PVC Size"
+                value={customSize}
+                placeholder={suggestedSize}
+                onChange={e => setCustomSize(e.target.value)}
+                size="small"
+                fullWidth
+                error={!!dumpSizeError}
+                helperText={
+                  dumpSizeError ||
+                  `Blank = ${suggestedSize} (auto). Larger if the storage class has a minimum size`
+                }
+                inputProps={{ 'aria-label': 'PVC Size' }}
+                InputProps={{ sx: { fontFamily: 'monospace', fontSize: '0.75rem' } }}
+                InputLabelProps={{ shrink: true, sx: { fontSize: '0.8rem' } }}
+                FormHelperTextProps={{ sx: { fontSize: '0.65rem' } }}
+              />
               <FormControl size="small" fullWidth>
                 <InputLabel sx={{ fontSize: '0.8rem' }}>Storage Class</InputLabel>
                 <Select
@@ -2304,7 +2334,7 @@ export default function MemoryDumpTab({
               <Button
                 variant="contained"
                 onClick={triggerDump}
-                disabled={loading || !pvcName.trim() || !isRunning}
+                disabled={loading || !pvcName.trim() || !isRunning || !!dumpSizeError}
                 startIcon={
                   loading ? (
                     <CircularProgress size={14} />

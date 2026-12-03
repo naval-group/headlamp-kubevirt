@@ -274,6 +274,35 @@ describe('analysis pod', () => {
       ).toBeInTheDocument();
     });
 
+    it('creates the dump PVC with a larger size typed by the user, never smaller', async () => {
+      handler = (url, opts) => {
+        if (url.endsWith(`/virtualmachines/${VM}`)) return { status: {} };
+        if (url.endsWith('/persistentvolumeclaims')) {
+          return opts?.method === 'POST' ? {} : { items: [] };
+        }
+        if (url.endsWith('/memorydump')) return {};
+        return defaultHandler(url);
+      };
+      render(tab());
+      fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+      const size = screen.getByLabelText('PVC Size');
+      fireEvent.change(size, { target: { value: '1Mi' } });
+      expect(screen.getByText(/^At least/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Dump$/ })).toBeDisabled();
+      fireEvent.change(size, { target: { value: '100Gi' } });
+      fireEvent.click(screen.getByRole('button', { name: /^Dump$/ }));
+      await waitFor(() =>
+        expect(
+          request.mock.calls.some(
+            ([u, o]: [string, any]) =>
+              u.endsWith('/persistentvolumeclaims') &&
+              o?.method === 'POST' &&
+              JSON.parse(o.body).spec.resources.requests.storage === '100Gi'
+          )
+        ).toBe(true)
+      );
+    });
+
     it("picks the cluster's default storage class", async () => {
       handler = url => {
         if (url.includes('storageclasses')) {
