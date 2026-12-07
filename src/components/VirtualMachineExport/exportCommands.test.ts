@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCurlCommand,
+  exportDownload,
   MASKED_TOKEN,
   rewriteUrl,
   safeHttpUrl,
@@ -18,6 +19,23 @@ describe('safeHttpUrl', () => {
     expect(safeHttpUrl('data:text/html,<b>x</b>')).toBeNull();
     expect(safeHttpUrl('/relative/path')).toBeNull();
     expect(safeHttpUrl(undefined)).toBeNull();
+  });
+});
+
+describe('exportDownload', () => {
+  const u = 'https://h.ns.svc:8443/volumes/v/x';
+  it('names the output file by format', () => {
+    expect(exportDownload('v', 'raw', u)).toEqual({ url: u, output: 'v.img' });
+    expect(exportDownload('v', 'gzip', u)).toEqual({ url: u, output: 'v.img.gz' });
+    expect(exportDownload('v', 'tar.gz', u)).toEqual({ url: u, output: 'v.tar.gz' });
+  });
+
+  it('lists a dir export instead of saving it as one file', () => {
+    const dir = exportDownload('v', 'dir', 'https://h.ns.svc:8443/volumes/v/dir');
+    expect(dir).toEqual({ url: 'https://h.ns.svc:8443/volumes/v/dir/' });
+    const cmd = buildCurlCommand({ ...dir, localPort: '8443' });
+    expect(cmd).not.toContain('-o ');
+    expect(cmd).toContain("'https://localhost:8443/volumes/v/dir/'");
   });
 });
 

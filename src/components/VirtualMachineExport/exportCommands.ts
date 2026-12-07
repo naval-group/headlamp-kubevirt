@@ -32,6 +32,30 @@ export function rewriteUrl(url: string, localPort: string): string {
   }
 }
 
+/** KubeVirt export formats: raw, gzip (disk images), dir, tar.gz (filesystem volumes). */
+export interface ExportDownload {
+  url: string;
+  /** File to save to; undefined for `dir`, which is a listing of the volume's files */
+  output?: string;
+}
+
+/**
+ * The URL and file name to download one export format. `dir` serves a directory listing
+ * (the URL needs a trailing slash), so it has no single output file.
+ */
+export function exportDownload(volumeName: string, format: string, url: string): ExportDownload {
+  switch (format) {
+    case 'gzip':
+      return { url, output: `${volumeName}.img.gz` };
+    case 'tar.gz':
+      return { url, output: `${volumeName}.tar.gz` };
+    case 'dir':
+      return { url: url.endsWith('/') ? url : `${url}/` };
+    default:
+      return { url, output: `${volumeName}.img` };
+  }
+}
+
 /** Quote a value for a POSIX shell (single quotes), so status values cannot inject commands. */
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -42,8 +66,8 @@ export interface CurlCommandOptions {
   url: string;
   /** Local port of the port-forward to the export service */
   localPort: string;
-  /** Output file name */
-  output: string;
+  /** Output file name; without it curl prints to stdout (used for the dir listing) */
+  output?: string;
   /** Export token; omitted from the command when empty */
   token?: string;
   /** Path of the export's CA certificate. Without it the command uses -k (no TLS check). */
@@ -78,7 +102,7 @@ export function buildCurlCommand(opts: CurlCommandOptions): string {
   }
   parts.push(`curl ${tls}`);
   if (opts.token) parts.push(`-H ${shellQuote(`x-kubevirt-export-token: ${opts.token}`)}`);
-  parts.push(`-o ${shellQuote(opts.output)}`);
+  if (opts.output) parts.push(`-o ${shellQuote(opts.output)}`);
   parts.push(shellQuote(url));
   return parts.join(' \\\n  ');
 }

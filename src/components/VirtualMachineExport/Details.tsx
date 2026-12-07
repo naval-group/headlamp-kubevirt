@@ -21,7 +21,7 @@ import {
 import React, { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { ExportVolume, KubeCondition, KubeServiceSubset } from '../../types';
-import { buildCurlCommand, MASKED_TOKEN, safeHttpUrl } from './exportCommands';
+import { buildCurlCommand, exportDownload, MASKED_TOKEN, safeHttpUrl } from './exportCommands';
 import VirtualMachineExport from './VirtualMachineExport';
 
 function CopyButton({ text }: { text: string }) {
@@ -120,11 +120,7 @@ function CurlCommands({
             {volume.name}
           </Typography>
           {volume.formats?.map((format, fIdx) => {
-            const base = {
-              url: format.url,
-              localPort,
-              output: `${volume.name}.${format.format === 'gzip' ? 'img.gz' : 'img'}`,
-            };
+            const base = { ...exportDownload(volume.name, format.format, format.url), localPort };
             const command = (withCa: boolean, shownToken: string) =>
               buildCurlCommand({
                 ...base,
@@ -135,6 +131,12 @@ function CurlCommands({
             return (
               <Box key={fIdx} sx={{ ml: 2, mb: 1 }}>
                 <Chip label={format.format} size="small" variant="outlined" sx={{ mb: 0.5 }} />
+                {format.format === 'dir' && (
+                  <Typography variant="caption" color="text.secondary" component="div">
+                    Lists the files in the volume. Add a file name to the URL to download it, or use
+                    tar.gz for the whole volume.
+                  </Typography>
+                )}
                 {cert && (
                   <CommandBox
                     shown={command(true, masked)}
