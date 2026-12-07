@@ -115,7 +115,8 @@ describe('buildTemplateResource', () => {
     });
     expect(t.spec).toEqual({
       extra: true,
-      virtualMachine: vmResource,
+      // the VM inside follows the template namespace, whatever the editor held
+      virtualMachine: { metadata: { name: '${VM_NAME}', namespace: 'tenant-a' } },
       parameters: [{ name: 'VM_NAME' }],
     });
   });

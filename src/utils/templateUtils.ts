@@ -105,7 +105,8 @@ export function substituteParams(
  * A new template goes to the namespace of its VirtualMachine (or `default`). When editing
  * (`existing` set), the template keeps its own namespace and metadata (labels, annotations,
  * resourceVersion, ...) and the spec fields the wizard does not manage; only the name,
- * VM, parameters and message come from the wizard.
+ * VM, parameters and message come from the wizard, and the VM's namespace is set to the
+ * template's.
  */
 export function buildTemplateResource(opts: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -130,7 +131,10 @@ export function buildTemplateResource(opts: {
     metadata: { ...existingMeta, name, namespace },
     spec: {
       ...existingSpec,
-      virtualMachine: vmResource,
+      // When editing, the VM inside shows the template's namespace (it cannot move).
+      virtualMachine: existing
+        ? { ...vmResource, metadata: { ...vmResource.metadata, namespace } }
+        : vmResource,
       parameters,
       ...(message.trim() ? { message: message.trim() } : {}),
     },

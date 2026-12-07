@@ -129,7 +129,12 @@ export default function CreateTemplateWizard({
 
       if (initialTemplate) {
         setTemplateName(initialTemplate.getName());
-        setVmResource(initialTemplate.getVirtualMachineSpec() || defaultVMResource());
+        // The template cannot move namespace: show (and store) its own namespace in the VM.
+        const vm = initialTemplate.getVirtualMachineSpec() || defaultVMResource();
+        setVmResource({
+          ...vm,
+          metadata: { ...vm.metadata, namespace: initialTemplate.getNamespace() || 'default' },
+        });
         setMessage(initialTemplate.getMessage());
         const params = initialTemplate.getParameters().map(p => ({
           name: p.name,
@@ -525,7 +530,15 @@ export default function CreateTemplateWizard({
 
             {/* Tab content */}
             <Box sx={{ flex: 1, overflow: 'auto', p: vmTab === 0 ? 3 : 0 }}>
-              {vmTab === 0 && <VMFormFull resource={vmResource} onChange={setVmResource} />}
+              {vmTab === 0 && (
+                <VMFormFull
+                  resource={vmResource}
+                  onChange={setVmResource}
+                  namespaceLockedReason={
+                    isEdit ? 'The template namespace; it cannot be changed when editing' : undefined
+                  }
+                />
+              )}
               {vmTab === 1 && (
                 <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
                   <Box
