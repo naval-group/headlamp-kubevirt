@@ -18,7 +18,7 @@ import {
 import { useTheme } from '@mui/material/styles';
 import * as yaml from 'js-yaml';
 import { useSnackbar } from 'notistack';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { safeError } from '../../utils/sanitize';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
 
@@ -92,6 +92,13 @@ export default function YAMLEditorTab({
   const [dvList, setDvList] = useState<Record<string, unknown>[]>([]);
   const [selectedDV, setSelectedDV] = useState('');
   const [loading, setLoading] = useState(false);
+  // Set when the server copy changes while the user has unsaved edits.
+  const [serverChanged, setServerChanged] = useState(false);
+  // Refs read by the load effect without re-running it.
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const loadedYamlRef = useRef('');
+  const loadedViewRef = useRef('');
 
   // Fetch pod data when pod view selected or podName changes
   useEffect(() => {
@@ -164,22 +171,36 @@ export default function YAMLEditorTab({
   const option = RESOURCE_OPTIONS.find(o => o.kind === resourceKind)!;
   const isReadOnly = !option.editable;
 
-  // Load YAML when resource or view changes
+  // Load YAML when resource or view changes. While the user has unsaved edits
+  // in the same view, keep them and only flag that the server copy changed.
+  const viewKey = `${resourceKind}:${selectedDV}`;
   useEffect(() => {
+    const sameView = loadedViewRef.current === viewKey;
+    loadedViewRef.current = viewKey;
     if (!currentResource) {
+      if (sameView && dirtyRef.current) return;
       setYamlContent('');
       setYamlError(null);
       setDirty(false);
+      setServerChanged(false);
+      loadedYamlRef.current = '';
       return;
     }
     try {
-      setYamlContent(yaml.dump(currentResource, { lineWidth: -1, noRefs: true }));
+      const serverYaml = yaml.dump(currentResource, { lineWidth: -1, noRefs: true });
+      if (sameView && dirtyRef.current) {
+        if (serverYaml !== loadedYamlRef.current) setServerChanged(true);
+        return;
+      }
+      setYamlContent(serverYaml);
       setYamlError(null);
       setDirty(false);
+      setServerChanged(false);
+      loadedYamlRef.current = serverYaml;
     } catch (e) {
       setYamlError(`Failed to serialize YAML: ${(e as Error).message}`);
     }
-  }, [currentResource, resourceKind, selectedDV]);
+  }, [currentResource, viewKey]);
 
   const handleYamlChange = (newYaml: string | undefined) => {
     if (!newYaml || isReadOnly) return;
@@ -211,6 +232,7 @@ export default function YAMLEditorTab({
       });
       enqueueSnackbar('VM updated successfully', { variant: 'success' });
       setDirty(false);
+      setServerChanged(false);
     } catch (e) {
       enqueueSnackbar(`Failed to save: ${safeError(e, 'yamlSave')}`, { variant: 'error' });
     } finally {
@@ -221,9 +243,12 @@ export default function YAMLEditorTab({
   const handleReset = () => {
     if (!currentResource) return;
     try {
-      setYamlContent(yaml.dump(currentResource, { lineWidth: -1, noRefs: true }));
+      const serverYaml = yaml.dump(currentResource, { lineWidth: -1, noRefs: true });
+      setYamlContent(serverYaml);
       setYamlError(null);
       setDirty(false);
+      setServerChanged(false);
+      loadedYamlRef.current = serverYaml;
     } catch {
       /* ignore */
     }
@@ -432,6 +457,22 @@ export default function YAMLEditorTab({
           {resourceKind === 'dv' && 'No DataVolumes found for this VM.'}
           {resourceKind === 'vmi' && 'No VMI found. The VM may not be running.'}
           {resourceKind === 'vm' && 'No VM data available.'}
+        </Alert>
+      )}
+
+      {dirty && serverChanged && (
+        <Alert
+          severity="warning"
+          icon={<Icon icon="mdi:alert-outline" />}
+          sx={{ py: 0 }}
+          action={
+            <Button color="inherit" size="small" onClick={handleReset}>
+              Reload
+            </Button>
+          }
+        >
+          The resource changed on the cluster since you started editing. Your edits are kept; Reload
+          discards them and loads the current version.
         </Alert>
       )}
 
