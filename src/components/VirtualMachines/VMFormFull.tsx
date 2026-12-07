@@ -64,6 +64,15 @@ import {
   volumePvcName,
   withDvtStorage,
 } from '../../utils/vmDisks';
+import {
+  FirmwareType,
+  readFirmwareType,
+  withCpuTopology,
+  withEfiPersistent,
+  withFirmwareType,
+  withNestedVirtualization,
+  withSimpleVcpus,
+} from '../../utils/vmCpuFirmware';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -417,7 +426,12 @@ export default function VMFormFull({
   const runStrategyValue = resource.spec?.runStrategy || 'Always';
 
   // Custom CPU/Memory
-  const customCpu = resource.spec?.template?.spec?.domain?.cpu?.cores?.toString() || '2';
+  // Simple mode shows the total vCPUs (cores x sockets x threads), which is what the VM gets
+  const vmCpu = resource.spec?.template?.spec?.domain?.cpu;
+  const customCpu =
+    vmCpu?.cores || vmCpu?.sockets || vmCpu?.threads
+      ? String((vmCpu.cores || 1) * (vmCpu.sockets || 1) * (vmCpu.threads || 1))
+      : '2';
   const customMemoryValue =
     resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
   const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
@@ -729,13 +743,12 @@ export default function VMFormFull({
   const architecture =
     (resource.spec?.template?.spec?.architecture as VMArchitecture | undefined) ||
     DEFAULT_VM_ARCHITECTURE;
-  const firmwareType = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi
-    ? 'uefi'
-    : 'bios';
+  const firmwareType = readFirmwareType(resource.spec?.template?.spec?.domain?.firmware);
   const cpuModel = resource.spec?.template?.spec?.domain?.cpu?.model || '';
   const enableNestedVirtualization =
     resource.spec?.template?.spec?.domain?.cpu?.features?.some(
-      (f: KubeResourceBuilder) => f.name === 'vmx' || f.name === 'svm'
+      (f: KubeResourceBuilder) =>
+        (f.name === 'vmx' || f.name === 'svm') && f.policy !== 'disable' && f.policy !== 'forbid'
     ) || false;
   const machineType = resource.spec?.template?.spec?.domain?.machine?.type || '';
   const machineTypeOptions = MACHINE_TYPE_OPTIONS[architecture];
@@ -743,7 +756,7 @@ export default function VMFormFull({
   const enableTPM = !!resource.spec?.template?.spec?.domain?.devices?.tpm;
   const enableEfiPersistent =
     !!resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi?.persistent;
-  const isUefi = firmwareType === 'uefi';
+  const isUefi = firmwareType !== 'bios';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
@@ -762,7 +775,9 @@ export default function VMFormFull({
   const enableDownwardMetrics = !!devices?.downwardMetrics;
 
   // Security
-  const enableSmm = !!resource.spec?.template?.spec?.domain?.features?.smm?.enabled;
+  // smm: {} means on (enabled defaults to true)
+  const smmFeature = resource.spec?.template?.spec?.domain?.features?.smm;
+  const enableSmm = !!smmFeature && smmFeature.enabled !== false;
 
   // Auto-attach (all default to true when absent)
   const autoGraphics = devices?.autoattachGraphicsDevice !== false;
@@ -1418,8 +1433,9 @@ export default function VMFormFull({
   const handleCustomCpuChange = (value: string) => {
     const cores = parseInt(value);
     if (!isNaN(cores) && cores > 0) {
+      // One socket, one thread; keep model, features, dedicatedCpuPlacement, numa, ...
       updateDomain({
-        cpu: { cores },
+        cpu: withSimpleVcpus(resource.spec?.template?.spec?.domain?.cpu, cores),
       });
     }
   };
@@ -1442,11 +1458,11 @@ export default function VMFormFull({
 
     if (!isNaN(coresNum) && !isNaN(socketsNum) && !isNaN(threadsNum)) {
       updateDomain({
-        cpu: {
+        cpu: withCpuTopology(resource.spec?.template?.spec?.domain?.cpu, {
           cores: coresNum,
           sockets: socketsNum,
           threads: threadsNum,
-        },
+        }),
       });
     }
   };
@@ -2380,20 +2396,16 @@ export default function VMFormFull({
   };
 
   // Advanced Details handlers
-  const handleFirmwareChange = (type: 'bios' | 'uefi' | 'uefi-secure') => {
-    if (type === 'bios') {
-      updateDomain({ firmware: undefined });
-    } else {
-      updateDomain({
-        firmware: {
-          bootloader: {
-            efi: {
-              secureBoot: type === 'uefi-secure',
-            },
-          },
-        },
-      });
-    }
+  const handleFirmwareChange = (type: FirmwareType) => {
+    // Keep uuid and serial: the guest sees them as its machine identity
+    const domain = resource.spec?.template?.spec?.domain;
+    updateDomain({
+      firmware: withFirmwareType(domain?.firmware, type),
+      // KubeVirt requires SMM for Secure Boot
+      ...(type === 'uefi-secure' && {
+        features: { ...(domain?.features || {}), smm: { enabled: true } },
+      }),
+    });
   };
 
   const handleCpuModelChange = (model: string) => {
@@ -2441,18 +2453,8 @@ export default function VMFormFull({
   };
 
   const handleNestedVirtualizationChange = (enabled: boolean) => {
-    const currentCpu = resource.spec?.template?.spec?.domain?.cpu || {};
-    const features = enabled
-      ? [
-          { name: 'vmx', policy: 'require' },
-          { name: 'svm', policy: 'require' },
-        ]
-      : undefined;
     updateDomain({
-      cpu: {
-        ...currentCpu,
-        features,
-      },
+      cpu: withNestedVirtualization(resource.spec?.template?.spec?.domain?.cpu, enabled),
     });
   };
 
@@ -2481,16 +2483,8 @@ export default function VMFormFull({
   };
 
   const handleEfiPersistentChange = (enabled: boolean) => {
-    const efi = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi || {};
     updateDomain({
-      firmware: {
-        bootloader: {
-          efi: {
-            ...efi,
-            persistent: enabled || undefined,
-          },
-        },
-      },
+      firmware: withEfiPersistent(resource.spec?.template?.spec?.domain?.firmware, enabled),
     });
   };
 
@@ -5624,7 +5618,8 @@ export default function VMFormFull({
                   color="text.secondary"
                   sx={{ display: 'block', ml: 4 }}
                 >
-                  Adds both vmx (Intel) and svm (AMD) CPU features with policy: require
+                  Adds the vmx (Intel) and svm (AMD) CPU features with policy: optional, so the VM
+                  can run on either kind of node
                 </Typography>
               </Box>
             )}
@@ -6183,7 +6178,12 @@ export default function VMFormFull({
             <Box sx={{ mb: 2 }}>
               <FormControlLabel
                 control={
-                  <Checkbox checked={enableSmm} onChange={e => handleSmmChange(e.target.checked)} />
+                  <Checkbox
+                    checked={enableSmm}
+                    // Secure Boot needs SMM: once on, it cannot be turned off while Secure Boot is
+                    disabled={firmwareType === 'uefi-secure' && enableSmm}
+                    onChange={e => handleSmmChange(e.target.checked)}
+                  />
                 }
                 label="System Management Mode (SMM)"
               />
@@ -6191,6 +6191,11 @@ export default function VMFormFull({
                 Required for UEFI Secure Boot — enables the System Management Mode firmware
                 interface
               </Typography>
+              {firmwareType === 'uefi-secure' && !enableSmm && (
+                <Typography variant="caption" color="warning.main" sx={{ display: 'block', ml: 4 }}>
+                  Secure Boot is on but SMM is not: turn SMM on, or the VM may be rejected
+                </Typography>
+              )}
             </Box>
           </Box>
 
