@@ -52,6 +52,7 @@ import {
   nextInterfaceName,
   readInterfaces,
 } from '../../utils/vmNetworks';
+import { withBootDvt, withoutBootSource } from '../../utils/vmBootDvt';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -219,6 +220,9 @@ export default function VMFormFull({
   // name changes, the matching volume and disk entries are always present and
   // correctly named — regardless of the order the user fills in the form.
   React.useEffect(() => {
+    // Editing an existing VM: its DataVolumes already exist under their current names, so the
+    // boot volume must not be renamed or re-added (that would clone a new OS disk on save)
+    if (editMode) return;
     const dvts = resource.spec?.dataVolumeTemplates;
     if (!dvts?.length) return;
 
@@ -242,6 +246,56 @@ export default function VMFormFull({
     const hasCorrectDisk = disks.some((d: KubeResourceBuilder) => d.name === expectedBootName);
 
     if (!dvtNeedsRename && hasCorrectVolume && hasCorrectDisk) return;
+
+    // A volume already uses the boot DVT under its current name (e.g. a VM copied with "Launch
+    // more like this"): rename the DVT and point that volume at the new name; keep its disk.
+    // The form's own boot volume and disk ("<old name>-boot-volume") are renamed with the DVT.
+    const referencing = volumes.findIndex(
+      (v: KubeResourceBuilder) => currentDvtName && v.dataVolume?.name === currentDvtName
+    );
+    if (referencing !== -1 && dvtNeedsRename) {
+      const renamedDvts = [...dvts];
+      renamedDvts[bootDvtIndex] = {
+        ...dvts[bootDvtIndex],
+        metadata: { ...dvts[bootDvtIndex].metadata, name: expectedBootName },
+      };
+      const oldVolumeName: string = volumes[referencing].name || '';
+      const ownVolume = oldVolumeName.endsWith('-boot-volume');
+      const renamedVolumes = volumes.map((v: KubeResourceBuilder, i: number) =>
+        i === referencing
+          ? {
+              ...v,
+              ...(ownVolume ? { name: expectedBootName } : {}),
+              dataVolume: { ...v.dataVolume, name: expectedBootName },
+            }
+          : v
+      );
+      const renamedDisks = ownVolume
+        ? disks.map((d: KubeResourceBuilder) =>
+            d.name === oldVolumeName ? { ...d, name: expectedBootName } : d
+          )
+        : disks;
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          dataVolumeTemplates: renamedDvts,
+          template: {
+            ...resource.spec?.template,
+            spec: {
+              ...resource.spec?.template?.spec,
+              domain: {
+                ...resource.spec?.template?.spec?.domain,
+                devices: { ...resource.spec?.template?.spec?.domain?.devices, disks: renamedDisks },
+              },
+              volumes: renamedVolumes,
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (referencing !== -1) return;
 
     // Remove any stale boot-volume entries
     const filteredVolumes = volumes.filter(
@@ -288,12 +342,11 @@ export default function VMFormFull({
   }, [resource.metadata?.name, resource.spec?.dataVolumeTemplates]);
 
   // Parse more state from resource
-  const bootSourceId = resource.spec?.dataVolumeTemplates?.[0]?.spec?.sourceRef?.name || '';
-
   // Detect boot source type from existing DVT
   const bootDvt = resource.spec?.dataVolumeTemplates?.find(
     (d: KubeResourceBuilder) => d.spec?.sourceRef || d.metadata?.name?.endsWith('-boot-volume')
   );
+  const bootSourceId = bootDvt?.spec?.sourceRef?.name || '';
   const derivedBootSourceType: string = bootDvt
     ? bootDvt.spec?.sourceRef
       ? 'dataSource'
@@ -1151,9 +1204,11 @@ export default function VMFormFull({
       },
     };
 
-    // Only set dataVolumeTemplates here; the useEffect below ensures
-    // matching volume/disk entries stay in sync automatically.
-    updateSpec({ dataVolumeTemplates: [dataVolumeTemplate] });
+    // Replace only the boot DVT: the DVTs of disks already added stay. The useEffect above keeps
+    // the matching volume/disk entries in sync.
+    updateSpec({
+      dataVolumeTemplates: withBootDvt(resource.spec?.dataVolumeTemplates, dataVolumeTemplate),
+    });
   };
 
   const handleBootDvtUpdate = (sourceSpec: KubeResourceBuilder, size?: string) => {
@@ -1202,16 +1257,8 @@ export default function VMFormFull({
   };
 
   const clearBootSource = () => {
-    const dvts = (resource.spec?.dataVolumeTemplates || []).filter(
-      (d: KubeResourceBuilder) => !d.metadata?.name?.endsWith('-boot-volume')
-    );
-    onChange({
-      ...resource,
-      spec: {
-        ...resource.spec,
-        dataVolumeTemplates: dvts.length > 0 ? dvts : undefined,
-      },
-    });
+    // Also removes the boot volume and disk, which would otherwise wait for a DataVolume forever
+    onChange({ ...resource, spec: withoutBootSource(resource.spec) });
   };
 
   // Resource Mode handlers
