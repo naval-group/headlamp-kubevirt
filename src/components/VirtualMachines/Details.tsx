@@ -2099,6 +2099,10 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
   );
 }
 
+/**
+ * Name of the VM's virt-launcher pod, or '' when it has none (stopped VM) or it cannot be read.
+ * Never a placeholder: the VM Doctor would poll the logs of a pod by that name.
+ */
 async function getPodName(name: string, namespace: string): Promise<string> {
   const request = ApiProxy.request;
   const queryParams = new URLSearchParams();
@@ -2109,9 +2113,13 @@ async function getPodName(name: string, namespace: string): Promise<string> {
       method: 'GET',
     });
   } catch (error) {
-    return 'Unknown';
+    return '';
   }
-  return response?.items[0]?.metadata?.name || 'Unknown';
+  // Only the virt-launcher pod (hotplug-volume pods carry the same label)
+  const launcher = (response?.items || []).find((p: { metadata?: { name?: string } }) =>
+    p.metadata?.name?.startsWith('virt-launcher-')
+  );
+  return launcher?.metadata?.name || '';
 }
 
 interface SnapshotsListProps {
