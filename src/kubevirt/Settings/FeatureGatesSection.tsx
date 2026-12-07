@@ -194,7 +194,7 @@ export const FEATURE_GATE_CATEGORIES: Record<
       {
         name: 'UtilityVolumes',
         description: 'Hot-plug utility volumes to virt-launcher',
-        versionHistory: { '1.7': 'Alpha' },
+        versionHistory: { '1.7': 'Alpha', '1.10': 'Beta' },
       },
       {
         name: 'ContainerPathVolumes',

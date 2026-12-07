@@ -5,10 +5,12 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Chip,
   CircularProgress,
   Divider,
   FormControl,
+  FormControlLabel,
   IconButton,
   InputLabel,
   LinearProgress,
@@ -20,8 +22,8 @@ import {
 } from '@mui/material';
 import { useSnackbar } from 'notistack';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { isFeatureGateEnabled } from '../../utils/featureGates';
-import { getForensicSettings } from '../../utils/pluginSettings';
+import { memoryDumpGates } from '../../utils/featureGates';
+import { ForensicSettings, getForensicSettings } from '../../utils/pluginSettings';
 import { isValidK8sName, safeError } from '../../utils/sanitize';
 import { getDumpPhaseColor, getDumpPhaseIcon, getPVCPhaseColor } from '../../utils/statusColors';
 import ConfirmDialog from '../common/ConfirmDialog';
@@ -64,6 +66,138 @@ interface DumpPVC {
   phase: string; // Bound, Pending, etc.
   isActive: boolean; // matches current memoryDumpRequest
   activePhase?: string; // InProgress, Completed, Failed
+  kernelRelease?: string; // guest kernel when the dump was taken (PVC annotation)
+}
+
+/**
+ * What to do about the dump already associated with the VM before dumping to `newClaim`.
+ * KubeVirt keeps one dump PVC per VM and refuses a dump to another PVC while one is associated.
+ * - 'none': nothing associated, or the same PVC (KubeVirt dumps to it again)
+ * - 'release': a finished dump is associated; remove the association first (the PVC is kept)
+ * - 'busy': a dump or a removal is still running; wait
+ */
+export function previousDumpAction(
+  req: { claimName?: string; phase?: string } | null | undefined,
+  newClaim: string
+): 'none' | 'release' | 'busy' {
+  if (!req?.claimName || req.claimName === newClaim) return 'none';
+  return req.phase === 'Completed' || req.phase === 'Failed' ? 'release' : 'busy';
+}
+
+/**
+ * vol-qemu makes Volatility3 read KubeVirt's QEMU ELF dumps (plain `vol` cannot: it does not take
+ * the page tables from QEMU's CPU notes). It is published on its own, not in the default toolbox
+ * image, as one layer of ghcr.io/genesary/kernel-isf-oci:tools. The analysis pod downloads that
+ * layer when the image has no vol-qemu, pinned to this digest so no other content can be installed.
+ */
+export const VOL_QEMU_LAYER =
+  'sha256:f414cbc6722f50e1bf3ea3479138db8960e023c50292e2c14ac21211e808b380';
+/** Where the analysis pod puts a downloaded vol-qemu (on the writable /tmp emptyDir). */
+export const VOL_QEMU_DIR = '/tmp/bin';
+/** Toolbox image recipe shown when vol-qemu is neither in the image nor downloadable. */
+export const VOL_QEMU_DOCKERFILE = `FROM sk4la/volatility3:2.26
+COPY --from=ghcr.io/genesary/kernel-isf-oci:tools /vol-qemu /usr/local/bin/vol-qemu`;
+
+/**
+ * Analysis container start script: use vol-qemu from the image, else download the pinned layer
+ * (Python stdlib only), then idle. It logs one "vol-qemu: ..." line that the tab reads.
+ */
+export const VOL_QEMU_BOOTSTRAP = `if command -v vol-qemu >/dev/null 2>&1; then echo "vol-qemu: in image"; else python3 - <<'PY' || echo "vol-qemu: missing"
+import hashlib, io, json, os, sys, tarfile, urllib.request as u
+R, REPO = "https://ghcr.io", "genesary/kernel-isf-oci"
+D = "${VOL_QEMU_LAYER}"
+try:
+    t = json.load(u.urlopen(f"{R}/token?scope=repository:{REPO}:pull", timeout=20))["token"]
+    b = u.urlopen(u.Request(f"{R}/v2/{REPO}/blobs/{D}", headers={"Authorization": "Bearer " + t}), timeout=60).read()
+    if "sha256:" + hashlib.sha256(b).hexdigest() != D:
+        raise ValueError("digest mismatch")
+    data = tarfile.open(fileobj=io.BytesIO(b)).extractfile("vol-qemu").read()
+    os.makedirs("${VOL_QEMU_DIR}", exist_ok=True)
+    with open("${VOL_QEMU_DIR}/vol-qemu", "wb") as f:
+        f.write(data)
+    os.chmod("${VOL_QEMU_DIR}/vol-qemu", 0o755)
+    print("vol-qemu: downloaded " + D)
+except Exception as e:
+    print(f"vol-qemu: download failed: {e}")
+    sys.exit(1)
+PY
+fi
+exec sleep infinity`;
+
+/**
+ * Hugepage page size when the VM's guest memory is backed by hugepages, else ''.
+ * KubeVirt then gives the launcher pod only its overhead (~300Mi) as normal memory. Dumping a
+ * large hugepage guest (8Gi on KubeVirt 1.10) gets virt-launcher killed and the VM restarted;
+ * memory headroom (limits.memory above memory.guest) avoids it.
+ */
+export function hugepagesPageSize(domain: unknown): string {
+  const d = domain as { memory?: { hugepages?: { pageSize?: string } } } | undefined;
+  return d?.memory?.hugepages?.pageSize || '';
+}
+
+/** vol-qemu state from the analysis container's log: null until the start script has reported. */
+export function volQemuState(log: string): 'image' | 'downloaded' | 'missing' | null {
+  if (/^vol-qemu: missing/m.test(log)) return 'missing';
+  if (/^vol-qemu: downloaded/m.test(log)) return 'downloaded';
+  if (/^vol-qemu: in image/m.test(log)) return 'image';
+  return null;
+}
+
+/** PVC annotation holding the guest kernel at the time of the dump, used to pick the symbols. */
+export const DUMP_KERNEL_ANNOTATION = 'headlamp-kubevirt/kernel-release';
+
+/**
+ * The kernel the guest runs now, from the guest agent. The VMI status copy
+ * (status.guestOSInfo) is not refreshed after a guest reboots into another kernel.
+ */
+export async function fetchLiveKernel(
+  namespace: string,
+  vmName: string
+): Promise<string | undefined> {
+  try {
+    const info = await ApiProxy.request(
+      `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachineinstances/${vmName}/guestosinfo`
+    );
+    return info?.os?.kernelRelease || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Kernel to load symbols for: the one recorded with the dump, else the guest's current one. */
+export function analysisKernel(
+  dump: { kernelRelease?: string } | undefined,
+  liveKernel: string | undefined,
+  statusKernel: string | undefined
+): string | undefined {
+  return dump?.kernelRelease || liveKernel || statusKernel || undefined;
+}
+
+/** Message when the symbols init container cannot pull its image, else ''. */
+export function isfPullError(
+  initStatuses: Array<{ name?: string; image?: string; state?: { waiting?: { reason?: string } } }>
+): string {
+  const s = initStatuses.find(
+    c =>
+      c?.name === 'isf-init' &&
+      ['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName'].includes(
+        c?.state?.waiting?.reason || ''
+      )
+  );
+  if (!s) return '';
+  return (
+    `No kernel symbols image ${s.image || ''} could be pulled. ` +
+    'It may not exist for this kernel: build one, or change the ISF registry/repository in Settings.'
+  );
+}
+
+/** The fields of a Kubernetes Event the dump tab reads. */
+interface PvcEvent {
+  type?: string;
+  reason?: string;
+  message?: string;
+  lastTimestamp?: string;
+  eventTime?: string;
 }
 
 function parseMemorySize(mem: string): number {
@@ -84,12 +218,29 @@ function parseMemorySize(mem: string): number {
   return Math.ceil(value * (units[unit] || 1));
 }
 
-function suggestPVCSize(vmMemory: string): string {
-  const memBytes = parseMemorySize(vmMemory);
+/**
+ * The smallest dump PVC KubeVirt accepts: the VMI's memory request + 100Mi, plus CDI's filesystem
+ * overhead for the storage class (KubeVirt's CalcExpectedSize and GetSizeIncludingFSOverhead),
+ * rounded up to whole Gi.
+ */
+export function suggestPVCSize(memoryRequest: string, fsOverhead: number): string {
+  const memBytes = parseMemorySize(memoryRequest);
   const overhead = 100 * 1024 * 1024;
-  const total = Math.ceil((memBytes + overhead) * 1.05);
+  const total = Math.ceil((memBytes + overhead) * (1 + fsOverhead));
   const giB = Math.ceil(total / 1024 ** 3);
   return `${giB}Gi`;
+}
+
+/** CDI's filesystem overhead for a storage class ("0.25" = 25%); CDI's default is 0.055. */
+export function fsOverheadFor(
+  cdiOverhead: { global?: string; storageClass?: Record<string, string> } | null | undefined,
+  storageClass: string
+): number {
+  // Not readable (users limited to a namespace): assume a large overhead rather than a dump
+  // KubeVirt refuses
+  if (!cdiOverhead) return 0.25;
+  const v = parseFloat(cdiOverhead.storageClass?.[storageClass] ?? cdiOverhead.global ?? '0.055');
+  return isNaN(v) ? 0.055 : v;
 }
 
 function CopyableCommand({ command, label }: { command: string; label?: string }) {
@@ -351,6 +502,197 @@ function ForensicCommandChip({
   return chip;
 }
 
+const ANALYSIS_POD_APP = 'volatility3-analysis';
+
+/** Labels the plugin puts on a Volatility3 analysis pod for one VM / dump PVC. */
+export function analysisPodLabels(vmName: string, pvcName: string): Record<string, string> {
+  return {
+    app: ANALYSIS_POD_APP,
+    'kubevirt.io/vm': vmName,
+    'kubevirt.io/memory-dump': pvcName,
+  };
+}
+
+/**
+ * True when `pod` is the plugin's analysis pod for this VM and dump PVC. Pod
+ * names (vol3-<pvc>) are predictable, so an existing pod with that name is only
+ * reused (or deleted) when its labels match.
+ */
+export function isOwnAnalysisPod(
+  pod: { metadata?: { labels?: Record<string, string> } } | null | undefined,
+  vmName: string,
+  pvcName: string
+): boolean {
+  const labels = pod?.metadata?.labels || {};
+  return Object.entries(analysisPodLabels(vmName, pvcName)).every(([k, v]) => labels[k] === v);
+}
+
+/**
+ * Pod spec for the Volatility3 analysis pod. Hardened: no service account
+ * token, no privilege escalation, all capabilities dropped, RuntimeDefault
+ * seccomp. It runs as the qemu user (107): the dump file is written by
+ * virt-launcher/libvirt as qemu and created with mode 0600, so uid 107 can read
+ * it, while root without capabilities (no DAC_OVERRIDE) could not. HOME points
+ * to a writable emptyDir for the volatility3 cache.
+ */
+export function buildAnalysisPod({
+  podName,
+  namespace,
+  vmName,
+  pvcName,
+  forensic,
+  kernelRelease,
+}: {
+  podName: string;
+  namespace: string;
+  vmName: string;
+  pvcName: string;
+  forensic: ForensicSettings;
+  kernelRelease?: string;
+}) {
+  const containerSecurityContext = {
+    allowPrivilegeEscalation: false,
+    capabilities: { drop: ['ALL'] },
+  };
+  const initContainers: Array<{
+    name: string;
+    image: string;
+    imagePullPolicy: string;
+    command: string[];
+    volumeMounts: Array<{ name: string; mountPath: string }>;
+    securityContext: typeof containerSecurityContext;
+  }> = [];
+  const volumes: Array<{
+    name: string;
+    persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
+    emptyDir?: Record<string, never>;
+  }> = [
+    {
+      name: 'memdump',
+      persistentVolumeClaim: {
+        claimName: pvcName,
+        readOnly: true,
+      },
+    },
+    {
+      name: 'symbols',
+      emptyDir: {},
+    },
+    {
+      name: 'tmp',
+      emptyDir: {},
+    },
+  ];
+  const volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }> = [
+    {
+      name: 'memdump',
+      mountPath: '/dump',
+      readOnly: true,
+    },
+    {
+      name: 'symbols',
+      mountPath: '/usr/local/lib/python3.12/site-packages/volatility3/symbols/linux',
+    },
+    // Writable scratch / HOME (volatility3 cache) for the non-root user
+    { name: 'tmp', mountPath: '/tmp' },
+  ];
+
+  if (kernelRelease) {
+    // Kernel detected via guest agent — add ISF init container to copy pre-built symbols
+    const isfImage = `${forensic.isfRegistry}/${forensic.isfRepo}:${kernelRelease}${forensic.isfSuffix}`;
+    const isfPullPolicy = forensic.isfRegistry.startsWith('localhost') ? 'Never' : 'IfNotPresent';
+    initContainers.push({
+      name: 'isf-init',
+      image: isfImage,
+      imagePullPolicy: isfPullPolicy,
+      command: ['sh', '-c', 'cp /symbols/linux/*.json /vol3-symbols/'],
+      volumeMounts: [{ name: 'symbols', mountPath: '/vol3-symbols' }],
+      securityContext: containerSecurityContext,
+    });
+  }
+
+  return {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: podName,
+      namespace,
+      labels: analysisPodLabels(vmName, pvcName),
+    },
+    spec: {
+      automountServiceAccountToken: false,
+      ...(initContainers.length > 0 ? { initContainers } : {}),
+      containers: [
+        {
+          name: 'vol3',
+          image: forensic.toolboxImage,
+          imagePullPolicy: forensic.toolboxImage.startsWith('localhost') ? 'Never' : 'IfNotPresent',
+          command: ['sh', '-c', VOL_QEMU_BOOTSTRAP],
+          volumeMounts,
+          securityContext: containerSecurityContext,
+          env: [
+            { name: 'HOME', value: '/tmp' },
+            ...(kernelRelease ? [{ name: 'KERNEL_RELEASE', value: kernelRelease }] : []),
+          ],
+          resources: {
+            requests: { cpu: '500m', memory: '4Gi' },
+            limits: { cpu: '2', memory: '12Gi' },
+          },
+        },
+      ],
+      volumes,
+      securityContext: {
+        runAsNonRoot: true,
+        runAsUser: 107,
+        runAsGroup: 107,
+        fsGroup: 107,
+        seccompProfile: { type: 'RuntimeDefault' },
+      },
+      restartPolicy: 'Never',
+    },
+  };
+}
+
+/** True when an ApiProxy error is a 404 (resource gone). */
+export function isNotFound(e: unknown): boolean {
+  if ((e as { status?: number } | null)?.status === 404) return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /\b404\b|not found/i.test(msg);
+}
+
+/**
+ * Wait until GET `url` returns 404. Rejects if the resource still exists
+ * after `timeoutMs`, so callers do not report a stuck deletion as success.
+ */
+export function waitForDeletion(url: string, timeoutMs = 120000, intervalMs = 2000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      clearInterval(interval);
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve();
+    };
+    const interval = setInterval(async () => {
+      try {
+        await ApiProxy.request(url);
+        // Still exists — keep waiting
+      } catch (e) {
+        if (isNotFound(e)) finish();
+        // Other errors (e.g. transient network): keep waiting until the timeout
+      }
+    }, intervalMs);
+    const timeout = setTimeout(() => {
+      const name = url.split('/').pop();
+      finish(
+        new Error(`timed out waiting for ${name} to be deleted (it may still be terminating)`)
+      );
+    }, timeoutMs);
+  });
+}
+
 export default function MemoryDumpTab({
   vmName,
   namespace,
@@ -376,6 +718,7 @@ export default function MemoryDumpTab({
 
   // Analysis pod state
   const [analysisPodName, setAnalysisPodName] = useState<string | null>(null);
+  const [volQemu, setVolQemu] = useState<'image' | 'downloaded' | 'missing' | null>(null);
   const [analysisPodContainer, setAnalysisPodContainer] = useState<string>('vol3');
   const [analysisPodStatus, setAnalysisPodStatus] = useState<
     'none' | 'creating' | 'waiting' | 'running' | 'failed' | 'deleting'
@@ -397,35 +740,136 @@ export default function MemoryDumpTab({
     'disconnected'
   );
 
-  const hotplugEnabled = isFeatureGateEnabled('HotplugVolumes');
+  const dumpGates = memoryDumpGates();
+  const hotplugEnabled = dumpGates.enabled;
   const vmiStatusObj = vmiData?.status as
     | { phase?: string; guestOSInfo?: { kernelRelease?: string } }
     | undefined;
   const vmiPhase = vmiStatusObj?.phase;
   const isRunning = vmiPhase === 'Running';
 
-  const kernelRelease = vmiStatusObj?.guestOSInfo?.kernelRelease;
+  const statusKernel = vmiStatusObj?.guestOSInfo?.kernelRelease;
+  const [liveKernel, setLiveKernel] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!isRunning || !hasAgent) {
+      setLiveKernel(undefined);
+      return;
+    }
+    let cancelled = false;
+    fetchLiveKernel(namespace, vmName).then(k => {
+      if (!cancelled) setLiveKernel(k);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRunning, hasAgent, namespace, vmName, statusKernel]);
+  const kernelRelease = liveKernel || statusKernel;
   const hasKernelInfo = hasAgent && !!kernelRelease;
 
   const vmMemory =
     vmItem?.jsonData?.spec?.template?.spec?.domain?.memory?.guest ||
     vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
     '0';
-  const suggestedSize = suggestPVCSize(vmMemory);
+  // KubeVirt sizes the dump from the running VMI's memory request
+  const memoryRequest =
+    (vmiData?.spec as { domain?: { resources?: { requests?: { memory?: string } } } } | undefined)
+      ?.domain?.resources?.requests?.memory ||
+    vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
+    vmMemory;
+  // Prefer the running VMI: it is what will be dumped
+  const hugepages = hugepagesPageSize(
+    (vmiData?.spec as { domain?: unknown } | undefined)?.domain ||
+      vmItem?.jsonData?.spec?.template?.spec?.domain
+  );
+  const [hugepagesAccepted, setHugepagesAccepted] = useState(false);
+  const [cdiOverhead, setCdiOverhead] = useState<
+    { global?: string; storageClass?: Record<string, string> } | null | undefined
+  >(undefined);
+  useEffect(() => {
+    ApiProxy.request('/apis/cdi.kubevirt.io/v1beta1/cdiconfigs/config')
+      .then((c: { status?: { filesystemOverhead?: { global?: string } } }) =>
+        setCdiOverhead(c?.status?.filesystemOverhead || {})
+      )
+      .catch(() => setCdiOverhead(null));
+  }, []);
+
+  const fsOverhead = fsOverheadFor(cdiOverhead, selectedSC);
+  const suggestedSize = suggestPVCSize(memoryRequest, fsOverhead);
+  // A larger size can be typed, e.g. for storage classes with a minimum volume size
+  const [customSize, setCustomSize] = useState('');
+  const dumpSize = customSize.trim() || suggestedSize;
+  const dumpSizeError = !/^\d+(\.\d+)?(Ki|Mi|Gi|Ti)$/.test(dumpSize)
+    ? 'Use a size like 16Gi or 100Gi'
+    : parseMemorySize(dumpSize) < parseMemorySize(suggestedSize)
+    ? `At least ${suggestedSize} (memory + 100Mi + ${Math.round(
+        fsOverhead * 100
+      )}% filesystem overhead of the storage class)`
+    : '';
 
   // Fetch storage classes
   useEffect(() => {
     ApiProxy.request('/apis/storage.k8s.io/v1/storageclasses')
-      .then((res: { items?: Array<{ metadata: { name: string } }> }) => {
-        const classes = (res?.items || []).map(
-          (sc: { metadata: { name: string } }) => sc.metadata.name
-        );
-        setStorageClasses(classes);
-        const virtSC = classes.find((c: string) => c.includes('virtualization'));
-        setSelectedSC(virtSC || classes[0] || '');
-      })
+      .then(
+        (res: {
+          items?: Array<{ metadata: { name: string; annotations?: Record<string, string> } }>;
+        }) => {
+          const items = res?.items || [];
+          const classes = items.map(sc => sc.metadata.name);
+          setStorageClasses(classes);
+          // The cluster's default class first (the first in the list may be one that cannot
+          // create a volume this small), then a "virtualization" class
+          const defaultSC = items.find(
+            sc =>
+              sc.metadata.annotations?.['storageclass.kubernetes.io/is-default-class'] === 'true'
+          )?.metadata.name;
+          const virtSC = classes.find((c: string) => c.includes('virtualization'));
+          setSelectedSC(defaultSC || virtSC || classes[0] || '');
+        }
+      )
       .catch(() => setStorageClasses([]));
   }, []);
+
+  // Why the selected dump's volume is still Pending (e.g. the storage backend refuses it):
+  // the latest warning event of the PVC, shown instead of an endless progress bar
+  const [pvcProblem, setPvcProblem] = useState('');
+  const pendingPvc =
+    dumpPVCs.find(d => d.name === selectedDump && d.phase === 'Pending')?.name || '';
+  useEffect(() => {
+    setPvcProblem('');
+    if (!pendingPvc) return;
+    let cancelled = false;
+    const check = () => {
+      const sel = encodeURIComponent(
+        `involvedObject.kind=PersistentVolumeClaim,involvedObject.name=${pendingPvc}`
+      );
+      ApiProxy.request(`/api/v1/namespaces/${namespace}/events?fieldSelector=${sel}`)
+        .then((res: { items?: PvcEvent[] }) => {
+          if (cancelled) return;
+          const warnings = (res?.items || [])
+            .filter(e => e.type === 'Warning')
+            .sort((a, b) =>
+              String(a.lastTimestamp || a.eventTime || '').localeCompare(
+                String(b.lastTimestamp || b.eventTime || '')
+              )
+            );
+          const last = warnings[warnings.length - 1];
+          setPvcProblem(last ? `${last.reason}: ${last.message}` : '');
+        })
+        .catch(() => {});
+    };
+    check();
+    const id = setInterval(check, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [pendingPvc, namespace]);
+
+  // Latest dump status for fetchDumpPVCs. A ref (not a dependency) so that a new
+  // status object does not recreate fetchDumpPVCs and re-run the load effect,
+  // which used to re-fetch VM + PVCs in a tight loop.
+  const dumpStatusRef = useRef<MemoryDumpRequest | null>(null);
+  dumpStatusRef.current = dumpStatus;
 
   // Fetch dump PVCs in namespace matching vmName-memdump-*
   const fetchDumpPVCs = useCallback(
@@ -440,7 +884,7 @@ export default function MemoryDumpTab({
           .filter(pvc => pvc.metadata.name.startsWith(prefix))
           .map(pvc => {
             const name = pvc.metadata.name;
-            const req = currentDumpStatus || dumpStatus;
+            const req = currentDumpStatus !== undefined ? currentDumpStatus : dumpStatusRef.current;
             const isActive = req?.claimName === name;
             return {
               name,
@@ -450,6 +894,7 @@ export default function MemoryDumpTab({
               phase: pvc.status?.phase || 'Unknown',
               isActive,
               activePhase: isActive ? req?.phase : undefined,
+              kernelRelease: pvc.metadata.annotations?.[DUMP_KERNEL_ANNOTATION] || undefined,
             };
           })
           .sort(
@@ -462,7 +907,7 @@ export default function MemoryDumpTab({
         return [];
       }
     },
-    [vmName, namespace, dumpStatus]
+    [vmName, namespace]
   );
 
   // Poll VM status for memoryDumpRequest
@@ -483,6 +928,8 @@ export default function MemoryDumpTab({
     (async () => {
       const req = await fetchDumpStatus();
       const pvcs = await fetchDumpPVCs(req);
+      // A dump already running (e.g. dialog reopened): follow it with the 3 s poll
+      if (req?.phase === 'InProgress') setPolling(true);
       // Auto-select on first load only
       if (!initialSelectionDone.current) {
         initialSelectionDone.current = true;
@@ -528,7 +975,19 @@ export default function MemoryDumpTab({
     const podName = `vol3-${selectedDump}`;
     ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`)
       .then(
-        (pod: { status?: { phase?: string }; spec?: { containers?: Array<{ name: string }> } }) => {
+        (pod: {
+          metadata?: { labels?: Record<string, string> };
+          status?: { phase?: string };
+          spec?: { containers?: Array<{ name: string }> };
+        }) => {
+          // A pod with this name that the plugin did not create for this
+          // VM/dump is not attached to (exec) — treat it as no analysis pod.
+          if (!isOwnAnalysisPod(pod, vmName, selectedDump)) {
+            setAnalysisPodName(null);
+            setAnalysisPodStatus('none');
+            setShowAnalysisTerminal(false);
+            return;
+          }
           const phase = pod?.status?.phase;
           const containers = pod?.spec?.containers || [];
           const mainContainer = containers[0]?.name || 'vol3';
@@ -551,7 +1010,7 @@ export default function MemoryDumpTab({
         setAnalysisPodStatus('none');
         setShowAnalysisTerminal(false);
       });
-  }, [selectedDump, namespace]);
+  }, [selectedDump, namespace, vmName]);
 
   // Poll analysis pod until running
   const pollAnalysisPod = useCallback(
@@ -591,6 +1050,16 @@ export default function MemoryDumpTab({
             detail = 'Pending';
           }
           setAnalysisPodDetail(detail);
+
+          const pullError = isfPullError(initStatuses);
+          if (pullError) {
+            clearInterval(interval);
+            pollIntervalRef.current = null;
+            setAnalysisPodStatus('failed');
+            setAnalysisPodDetail(pullError);
+            enqueueSnackbar(pullError, { variant: 'error' });
+            return;
+          }
 
           if (phase === 'Running') {
             clearInterval(interval);
@@ -648,6 +1117,10 @@ export default function MemoryDumpTab({
       enqueueSnackbar('PVC name is required', { variant: 'warning' });
       return;
     }
+    if (dumpSizeError) {
+      enqueueSnackbar(`PVC size: ${dumpSizeError}`, { variant: 'warning' });
+      return;
+    }
     if (!isValidK8sName(pvcName.trim())) {
       enqueueSnackbar('PVC name must be lowercase alphanumeric with hyphens/dots only', {
         variant: 'warning',
@@ -657,15 +1130,67 @@ export default function MemoryDumpTab({
 
     setLoading(true);
 
+    // Release the previous dump's association first: KubeVirt allows one dump PVC per VM
+    const vmPath = `/apis/kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}`;
+    try {
+      const vm = await ApiProxy.request(vmPath);
+      const prev = vm?.status?.memoryDumpRequest as MemoryDumpRequest | undefined;
+      const action = previousDumpAction(prev, pvcName);
+      if (action === 'busy') {
+        enqueueSnackbar(
+          `The dump to ${prev?.claimName} is still ${
+            prev?.phase || 'running'
+          }; wait for it to finish.`,
+          { variant: 'warning' }
+        );
+        setLoading(false);
+        return;
+      }
+      if (action === 'release') {
+        await ApiProxy.request(
+          `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}/removememorydump`,
+          { method: 'PUT', isJSON: false }
+        );
+        // Wait until KubeVirt has dropped the association (the old PVC and its dump stay)
+        const deadline = Date.now() + 120000;
+        for (;;) {
+          const cur = await ApiProxy.request(vmPath);
+          if (!cur?.status?.memoryDumpRequest) break;
+          if (Date.now() > deadline) {
+            throw new Error(
+              `the previous dump ${prev?.claimName} is still associated after 2 minutes`
+            );
+          }
+          await new Promise(r => setTimeout(r, 2000));
+        }
+        setDumpStatus(null);
+      }
+    } catch (e: unknown) {
+      enqueueSnackbar(`Could not release the previous dump: ${safeError(e, 'releasePrevDump')}`, {
+        variant: 'error',
+      });
+      setLoading(false);
+      return;
+    }
+
+    // Only a PVC created here is removed again if the dump request fails;
+    // an existing PVC (409) is left alone.
+    let createdPVC = false;
+    // Record the kernel the guest runs now, so the analysis loads matching symbols later
+    const dumpKernel = (hasAgent && (await fetchLiveKernel(namespace, vmName))) || kernelRelease;
     try {
       const pvc = {
         apiVersion: 'v1',
         kind: 'PersistentVolumeClaim',
-        metadata: { name: pvcName, namespace },
+        metadata: {
+          name: pvcName,
+          namespace,
+          ...(dumpKernel ? { annotations: { [DUMP_KERNEL_ANNOTATION]: dumpKernel } } : {}),
+        },
         spec: {
           accessModes: ['ReadWriteOnce'],
           volumeMode: 'Filesystem',
-          resources: { requests: { storage: suggestedSize } },
+          resources: { requests: { storage: dumpSize } },
           ...(selectedSC ? { storageClassName: selectedSC } : {}),
         },
       };
@@ -675,6 +1200,7 @@ export default function MemoryDumpTab({
         body: JSON.stringify(pvc),
         headers: { 'Content-Type': 'application/json' },
       });
+      createdPVC = true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       if (!msg.includes('409') && !msg.includes('already exists')) {
@@ -715,14 +1241,34 @@ export default function MemoryDumpTab({
       setShowNewDumpForm(false);
       setSelectedDump(pvcName);
     } catch (e: unknown) {
-      enqueueSnackbar(`Failed to trigger memory dump: ${safeError(e, 'triggerDump')}`, {
+      let cleanup = '';
+      if (createdPVC) {
+        try {
+          await ApiProxy.request(
+            `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcName}`,
+            {
+              method: 'DELETE',
+              isJSON: false,
+            }
+          );
+          cleanup = ` The PVC ${pvcName} was removed.`;
+        } catch (delErr: unknown) {
+          cleanup = isNotFound(delErr)
+            ? ''
+            : ` The PVC ${pvcName} could not be removed (${safeError(
+                delErr,
+                'deleteDumpPVC'
+              )}); delete it manually.`;
+        }
+      }
+      enqueueSnackbar(`Failed to trigger memory dump: ${safeError(e, 'triggerDump')}.${cleanup}`, {
         variant: 'error',
       });
       setLoading(false);
     }
   };
 
-  const removeDump = async () => {
+  const removeDump = async (): Promise<boolean> => {
     try {
       await ApiProxy.request(
         `/apis/subresources.kubevirt.io/v1/namespaces/${namespace}/virtualmachines/${vmName}/removememorydump`,
@@ -731,10 +1277,12 @@ export default function MemoryDumpTab({
       enqueueSnackbar('Memory dump association removed', { variant: 'success' });
       setDumpStatus(null);
       await fetchDumpPVCs(null);
+      return true;
     } catch (e: unknown) {
       enqueueSnackbar(`Failed to remove dump association: ${safeError(e, 'removeDumpAssoc')}`, {
         variant: 'error',
       });
+      return false;
     }
   };
 
@@ -756,52 +1304,39 @@ export default function MemoryDumpTab({
     }
   };
 
-  // Helper: wait for a resource to be fully gone (404)
-  const waitForDeletion = (url: string, timeoutMs = 120000): Promise<void> => {
-    return new Promise(resolve => {
-      const interval = setInterval(async () => {
-        try {
-          await ApiProxy.request(url);
-          // Still exists — keep waiting
-        } catch {
-          clearInterval(interval);
-          clearTimeout(timeout);
-          resolve();
-        }
-      }, 2000);
-      const timeout = setTimeout(() => {
-        clearInterval(interval);
-        resolve();
-      }, timeoutMs);
-    });
-  };
-
   const deletePVC = async (pvcToDelete: string) => {
     setDeletingPVC(pvcToDelete);
     enqueueSnackbar(`Deleting ${pvcToDelete}...`, { variant: 'info' });
     try {
-      // Also delete any analysis pod for this PVC — wait for it to be gone
-      const podName = `vol3-${pvcToDelete}`;
-      try {
-        await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`, {
-          method: 'DELETE',
-          isJSON: false,
-        });
-        await waitForDeletion(`/api/v1/namespaces/${namespace}/pods/${podName}`);
-      } catch {
-        /* pod may not exist */
+      // 1. Detach it from the VM first if it is the active dump; otherwise the
+      //    PVC stays in use (pvc-protection) and its deletion never completes.
+      if (dumpStatusRef.current?.claimName === pvcToDelete) {
+        if (!(await removeDump())) return;
       }
 
-      await ApiProxy.request(
-        `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`,
-        {
-          method: 'DELETE',
-          isJSON: false,
+      // 2. Delete the analysis pod for this PVC and wait for it to be gone
+      const podName = `vol3-${pvcToDelete}`;
+      const podUrl = `/api/v1/namespaces/${namespace}/pods/${podName}`;
+      let pod = null;
+      try {
+        pod = await ApiProxy.request(podUrl);
+      } catch (e: unknown) {
+        if (!isNotFound(e)) throw e;
+      }
+      // Never delete a pod with this name that the plugin did not create
+      if (pod && isOwnAnalysisPod(pod, vmName, pvcToDelete)) {
+        try {
+          await ApiProxy.request(podUrl, { method: 'DELETE', isJSON: false });
+          await waitForDeletion(podUrl);
+        } catch (e: unknown) {
+          if (!isNotFound(e)) throw e;
         }
-      );
-      await waitForDeletion(
-        `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`
-      );
+      }
+
+      // 3. Delete the PVC and wait for it to be gone
+      const pvcUrl = `/api/v1/namespaces/${namespace}/persistentvolumeclaims/${pvcToDelete}`;
+      await ApiProxy.request(pvcUrl, { method: 'DELETE', isJSON: false });
+      await waitForDeletion(pvcUrl);
 
       enqueueSnackbar(`Deleted ${pvcToDelete}`, { variant: 'success' });
 
@@ -811,20 +1346,12 @@ export default function MemoryDumpTab({
         setAnalysisPodStatus('none');
         setShowAnalysisTerminal(false);
       }
-
-      // If this was the active dump, remove association
-      if (dumpStatus?.claimName === pvcToDelete) {
-        try {
-          await removeDump();
-        } catch {
-          /* ignore */
-        }
-      }
-
-      await fetchDumpPVCs();
     } catch (e: unknown) {
-      enqueueSnackbar(`Failed to delete PVC: ${safeError(e, 'deletePVC')}`, { variant: 'error' });
+      enqueueSnackbar(`Failed to delete ${pvcToDelete}: ${safeError(e, 'deletePVC')}`, {
+        variant: 'error',
+      });
     } finally {
+      await fetchDumpPVCs();
       setDeletingPVC(null);
     }
   };
@@ -834,96 +1361,21 @@ export default function MemoryDumpTab({
 
     const podName = `vol3-${selectedDump}`;
     setAnalysisPodStatus('creating');
+    const dump = dumpPVCs.find(d => d.name === selectedDump);
+    const live =
+      !dump?.kernelRelease && hasAgent ? await fetchLiveKernel(namespace, vmName) : undefined;
+    const kernel = analysisKernel(dump, live, hasAgent ? kernelRelease : undefined);
 
-    // Build pod spec matching vol3-poc pattern
-    const forensic = getForensicSettings();
-    const initContainers: Array<{
-      name: string;
-      image: string;
-      imagePullPolicy: string;
-      command: string[];
-      volumeMounts: Array<{ name: string; mountPath: string }>;
-    }> = [];
-    const volumes: Array<{
-      name: string;
-      persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
-      emptyDir?: Record<string, never>;
-    }> = [
-      {
-        name: 'memdump',
-        persistentVolumeClaim: {
-          claimName: selectedDump,
-          readOnly: true,
-        },
-      },
-      {
-        name: 'symbols',
-        emptyDir: {},
-      },
-    ];
-    const volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }> = [
-      {
-        name: 'memdump',
-        mountPath: '/dump',
-        readOnly: true,
-      },
-      {
-        name: 'symbols',
-        mountPath: '/usr/local/lib/python3.12/site-packages/volatility3/symbols/linux',
-      },
-    ];
-
-    if (hasKernelInfo) {
-      // Kernel detected via guest agent — add ISF init container to copy pre-built symbols
-      const isfImage = `${forensic.isfRegistry}/${forensic.isfRepo}:${kernelRelease}${forensic.isfSuffix}`;
-      const isfPullPolicy = forensic.isfRegistry.startsWith('localhost') ? 'Never' : 'IfNotPresent';
-      initContainers.push({
-        name: 'isf-init',
-        image: isfImage,
-        imagePullPolicy: isfPullPolicy,
-        command: ['sh', '-c', 'cp /symbols/linux/*.json /vol3-symbols/'],
-        volumeMounts: [{ name: 'symbols', mountPath: '/vol3-symbols' }],
-      });
-    }
+    const pod = buildAnalysisPod({
+      podName,
+      namespace,
+      vmName,
+      pvcName: selectedDump,
+      forensic: getForensicSettings(),
+      kernelRelease: kernel,
+    });
 
     try {
-      const pod = {
-        apiVersion: 'v1',
-        kind: 'Pod',
-        metadata: {
-          name: podName,
-          namespace,
-          labels: {
-            app: 'volatility3-analysis',
-            'kubevirt.io/vm': vmName,
-            'kubevirt.io/memory-dump': selectedDump,
-          },
-        },
-        spec: {
-          ...(initContainers.length > 0 ? { initContainers } : {}),
-          containers: [
-            {
-              name: 'vol3',
-              image: forensic.toolboxImage,
-              imagePullPolicy: forensic.toolboxImage.startsWith('localhost')
-                ? 'Never'
-                : 'IfNotPresent',
-              command: ['sleep', 'infinity'],
-              volumeMounts,
-              securityContext: { runAsUser: 0 },
-              env: [...(hasKernelInfo ? [{ name: 'KERNEL_RELEASE', value: kernelRelease }] : [])],
-              resources: {
-                requests: { cpu: '500m', memory: '4Gi' },
-                limits: { cpu: '2', memory: '12Gi' },
-              },
-            },
-          ],
-          volumes,
-          securityContext: { fsGroup: 107 },
-          restartPolicy: 'Never',
-        },
-      };
-
       await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods`, {
         method: 'POST',
         body: JSON.stringify(pod),
@@ -937,15 +1389,27 @@ export default function MemoryDumpTab({
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       if (errMsg.includes('409') || errMsg.includes('already exists')) {
-        setAnalysisPodName(podName);
+        // Reuse the existing pod only if it is ours for this VM and dump
+        let existing: {
+          metadata?: { labels?: Record<string, string> };
+          spec?: { containers?: Array<{ name: string }> };
+        } | null = null;
         try {
-          const existing = await ApiProxy.request(
-            `/api/v1/namespaces/${namespace}/pods/${podName}`
-          );
-          setAnalysisPodContainer(existing?.spec?.containers?.[0]?.name || 'vol3');
+          existing = await ApiProxy.request(`/api/v1/namespaces/${namespace}/pods/${podName}`);
         } catch {
-          /* use default */
+          existing = null;
         }
+        if (!isOwnAnalysisPod(existing, vmName, selectedDump)) {
+          enqueueSnackbar(
+            `A pod named ${podName} already exists but is not the analysis pod for this VM and dump; not using it. Delete or rename it and try again.`,
+            { variant: 'error' }
+          );
+          setAnalysisPodStatus('failed');
+          setAnalysisPodDetail('Name conflict with another pod');
+          return;
+        }
+        setAnalysisPodName(podName);
+        setAnalysisPodContainer(existing?.spec?.containers?.[0]?.name || 'vol3');
         pollAnalysisPod(podName);
       } else {
         enqueueSnackbar(`Failed to create analysis pod: ${safeError(e, 'createAnalysisPod')}`, {
@@ -1030,27 +1494,68 @@ export default function MemoryDumpTab({
     };
   }, []);
 
-  if (!hotplugEnabled) {
-    return (
-      <Alert severity="warning" icon={<Icon icon="mdi:memory" />}>
-        Memory Dump requires the <strong>HotplugVolumes</strong> feature gate to be enabled in
-        KubeVirt configuration.
-      </Alert>
-    );
-  }
-
   const isInProgress = dumpStatus?.phase === 'InProgress';
   const selectedDumpPVC = dumpPVCs.find(d => d.name === selectedDump);
   const selectedIsCompleted = selectedDumpPVC?.isActive
     ? selectedDumpPVC.activePhase === 'Completed'
     : selectedDumpPVC?.phase === 'Bound'; // non-active PVCs with data are Bound
   const showTerminal = analysisPodStatus === 'running' && showAnalysisTerminal && !!analysisPodName;
+
+  // Read the analysis container's start-script line: is vol-qemu available?
+  useEffect(() => {
+    setVolQemu(null);
+    if (analysisPodStatus !== 'running' || !analysisPodName) return;
+    let cancelled = false;
+    let tries = 0;
+    const check = async () => {
+      try {
+        const resp: string | { text?: () => Promise<string> } = await ApiProxy.request(
+          `/api/v1/namespaces/${namespace}/pods/${analysisPodName}/log?container=vol3&tailLines=20`,
+          { isJSON: false }
+        );
+        const text =
+          typeof resp === 'string' ? resp : resp?.text ? await resp.text() : String(resp);
+        const state = volQemuState(text);
+        if (cancelled) return;
+        if (state) {
+          setVolQemu(state);
+          return;
+        }
+      } catch {
+        // log not readable yet: try again
+      }
+      // The download can take up to ~80s (token + blob timeouts)
+      if (!cancelled && ++tries < 40) timer = setTimeout(check, 3000);
+    };
+    let timer: ReturnType<typeof setTimeout> = setTimeout(check, 1000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [analysisPodStatus, analysisPodName, namespace]);
   // Keep terminal mounted (display:none) once opened, so session survives tab switches
   const terminalMounted =
     terminalEverOpened && analysisPodStatus === 'running' && !!analysisPodName;
   useEffect(() => {
     if (showTerminal && !terminalEverOpened) setTerminalEverOpened(true);
   }, [showTerminal, terminalEverOpened]);
+
+  // All hooks must run before this early return (hook order must not depend on
+  // the feature gate, which can change when switching cluster).
+  if (!hotplugEnabled) {
+    return (
+      <Alert severity="warning" icon={<Icon icon="mdi:memory" />}>
+        Memory Dump requires the{' '}
+        {dumpGates.gates.map((g, i) => (
+          <React.Fragment key={g}>
+            {i > 0 && ' or '}
+            <strong>{g}</strong>
+          </React.Fragment>
+        ))}{' '}
+        feature gate to be enabled in the KubeVirt configuration.
+      </Alert>
+    );
+  }
 
   // ─── Sidebar: Dump PVC item ──────────────────────────────────────
   const renderDumpItem = (dump: DumpPVC) => {
@@ -1366,7 +1871,7 @@ export default function MemoryDumpTab({
               size="small"
               variant="outlined"
               color="inherit"
-              onClick={removeDump}
+              onClick={() => removeDump()}
               startIcon={<Icon icon="mdi:close-circle-outline" width={14} />}
               sx={{ fontSize: '0.7rem', py: 0.25 }}
             >
@@ -1376,6 +1881,15 @@ export default function MemoryDumpTab({
         </Box>
 
         {dumpIsInProgress && <LinearProgress sx={{ borderRadius: 1, flexShrink: 0 }} />}
+
+        {pvcProblem && selectedDumpPVC.phase === 'Pending' && (
+          <Alert severity="error" sx={{ flexShrink: 0, wordBreak: 'break-word' }}>
+            The dump volume cannot be created, so the dump will not finish. {pvcProblem}
+            <br />
+            Remove this dump and start a new one with a larger PVC Size (e.g. the class minimum) or
+            on another storage class.
+          </Alert>
+        )}
 
         {dumpStatus?.message && selectedDumpPVC.isActive && (
           <Alert severity={dumpIsFailed ? 'error' : 'info'} sx={{ flexShrink: 0 }}>
@@ -1599,6 +2113,23 @@ export default function MemoryDumpTab({
               </Box>
             )}
 
+            {analysisPodStatus === 'running' && volQemu === 'missing' && (
+              <Alert severity="warning" sx={{ flexShrink: 0 }}>
+                <Typography variant="body2" sx={{ mb: 0.5 }}>
+                  The toolbox image has no <code>vol-qemu</code>, and the pod could not download it
+                  (no internet access from the pod?). KubeVirt memory dumps need it: plain{' '}
+                  <code>vol</code> cannot read them, so the commands below will fail. Build a
+                  toolbox image with it and set it as the Toolbox Image in the plugin Settings:
+                </Typography>
+                <Box
+                  component="pre"
+                  sx={{ m: 0, p: 1, fontSize: '0.75rem', bgcolor: 'action.hover', borderRadius: 1 }}
+                >
+                  {VOL_QEMU_DOCKERFILE}
+                </Box>
+              </Alert>
+            )}
+
             {analysisPodStatus === 'running' && !showAnalysisTerminal && (
               <Box display="flex" alignItems="center" gap={1} flexShrink={0}>
                 <Button
@@ -1706,16 +2237,15 @@ export default function MemoryDumpTab({
                       vol3 @ {analysisPodName}
                     </Typography>
                     {terminalStatus === 'disconnected' && (
-                      <Tooltip title="Reconnect" arrow>
-                        <IconButton
-                          size="small"
-                          aria-label="Reconnect"
-                          onClick={() => terminalRef.current?.reconnect()}
-                          sx={{ p: 0.25 }}
-                        >
-                          <Icon icon="mdi:refresh" width={14} />
-                        </IconButton>
-                      </Tooltip>
+                      <Button
+                        size="small"
+                        variant="contained"
+                        onClick={() => terminalRef.current?.reconnect()}
+                        startIcon={<Icon icon="mdi:refresh" width={14} />}
+                        sx={{ py: 0, px: 1, fontSize: '0.7rem', minWidth: 0 }}
+                      >
+                        Reconnect
+                      </Button>
                     )}
                   </Box>
                   <Box flex={1} />
@@ -1775,6 +2305,7 @@ export default function MemoryDumpTab({
                       namespace={namespace}
                       container={analysisPodContainer}
                       connectMessage="Connecting to Volatility3 analysis pod... Dump is at /dump/"
+                      shellInit={`export PATH=${VOL_QEMU_DIR}:$PATH`}
                       hideToolbar
                       onStatusChange={setTerminalStatus}
                     />
@@ -2041,7 +2572,7 @@ export default function MemoryDumpTab({
                 />
                 <Chip
                   icon={<Icon icon="mdi:harddisk" width={12} />}
-                  label={`PVC: ${suggestedSize}`}
+                  label={`PVC: ${dumpSize}`}
                   size="small"
                   variant="outlined"
                   sx={{ fontSize: '0.65rem', height: 20, '& .MuiChip-label': { px: 0.5 } }}
@@ -2066,6 +2597,23 @@ export default function MemoryDumpTab({
                 InputProps={{ sx: { fontFamily: 'monospace', fontSize: '0.75rem' } }}
                 InputLabelProps={{ sx: { fontSize: '0.8rem' } }}
               />
+              <TextField
+                label="PVC Size"
+                value={customSize}
+                placeholder={suggestedSize}
+                onChange={e => setCustomSize(e.target.value)}
+                size="small"
+                fullWidth
+                error={!!dumpSizeError}
+                helperText={
+                  dumpSizeError ||
+                  `Blank = ${suggestedSize} (auto). Larger if the storage class has a minimum size`
+                }
+                inputProps={{ 'aria-label': 'PVC Size' }}
+                InputProps={{ sx: { fontFamily: 'monospace', fontSize: '0.75rem' } }}
+                InputLabelProps={{ shrink: true, sx: { fontSize: '0.8rem' } }}
+                FormHelperTextProps={{ sx: { fontSize: '0.65rem' } }}
+              />
               <FormControl size="small" fullWidth>
                 <InputLabel sx={{ fontSize: '0.8rem' }}>Storage Class</InputLabel>
                 <Select
@@ -2081,10 +2629,40 @@ export default function MemoryDumpTab({
                   ))}
                 </Select>
               </FormControl>
+              {hugepages && (
+                <Alert severity="warning" sx={{ fontSize: '0.75rem', py: 0.5 }}>
+                  This VM's memory ({vmMemory}) uses {hugepages} hugepages, so its launcher pod only
+                  has its overhead (about 300Mi) as normal memory. On larger hugepage VMs (seen at
+                  8Gi) the launcher is killed during the dump and the <strong>VM restarts</strong>.
+                  Giving the VM headroom avoids it: <code>resources.limits.memory</code> above{' '}
+                  <code>memory.guest</code> (needs a restart).
+                  <FormControlLabel
+                    sx={{ display: 'flex', mt: 0.5 }}
+                    control={
+                      <Checkbox
+                        size="small"
+                        checked={hugepagesAccepted}
+                        onChange={e => setHugepagesAccepted(e.target.checked)}
+                      />
+                    }
+                    label={
+                      <Typography sx={{ fontSize: '0.75rem' }}>
+                        Dump anyway: the VM may restart
+                      </Typography>
+                    }
+                  />
+                </Alert>
+              )}
               <Button
                 variant="contained"
                 onClick={triggerDump}
-                disabled={loading || !pvcName.trim() || !isRunning}
+                disabled={
+                  loading ||
+                  !pvcName.trim() ||
+                  !isRunning ||
+                  !!dumpSizeError ||
+                  (!!hugepages && !hugepagesAccepted)
+                }
                 startIcon={
                   loading ? (
                     <CircularProgress size={14} />

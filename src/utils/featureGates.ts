@@ -2,6 +2,7 @@ import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import {
   FEATURE_GATE_CATEGORIES,
   isFeatureGateEnabledForVersion,
+  parseKubeVirtVersion,
 } from '../kubevirt/Settings/FeatureGatesSection';
 import { currentCluster } from './currentCluster';
 
@@ -131,6 +132,21 @@ export function isFeatureGateEnabled(gate: string): boolean {
     featureGates,
     disabledFeatureGates
   );
+}
+
+/**
+ * The feature gates KubeVirt's memory-dump API checks, by version: UtilityVolumes from 1.10
+ * (Beta, so on unless disabled), HotplugVolumes or DeclarativeHotplugVolumes from 1.6, and
+ * HotplugVolumes before. With an unknown version any of them is accepted.
+ */
+export function memoryDumpGates(): { enabled: boolean; gates: string[] } {
+  const v = parseKubeVirtVersion(kubeVirtVersion);
+  const any = (gates: string[]) => ({ enabled: gates.some(isFeatureGateEnabled), gates });
+  if (!v) return any(['UtilityVolumes', 'DeclarativeHotplugVolumes', 'HotplugVolumes']);
+  const [major, minor] = v;
+  if (major > 1 || minor >= 10) return any(['UtilityVolumes']);
+  if (minor >= 6) return any(['DeclarativeHotplugVolumes', 'HotplugVolumes']);
+  return any(['HotplugVolumes']);
 }
 
 // Subscribe to feature gate changes
