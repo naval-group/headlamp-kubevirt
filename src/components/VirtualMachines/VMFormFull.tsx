@@ -73,6 +73,12 @@ import {
   withNestedVirtualization,
   withSimpleVcpus,
 } from '../../utils/vmCpuFirmware';
+import {
+  DEFAULT_USER_DATA_VOLUME,
+  findUserDataVolume,
+  setDataField,
+  withUserData,
+} from '../../utils/vmCloudInit';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -790,32 +796,71 @@ export default function VMFormFull({
   // Scheduling
   const priorityClassName = resource.spec?.template?.spec?.priorityClassName || '';
 
-  // User Data configuration
-  const userDataMode = resource.spec?.template?.spec?.volumes?.some(
-    (v: KubeResourceBuilder) => v.cloudInitConfigDrive
-  )
-    ? 'ignition'
-    : 'cloudInit';
-  const cloudInitVolume = resource.spec?.template?.spec?.volumes?.find(
-    (v: KubeResourceBuilder) => v.cloudInitNoCloud
+  // User Data configuration: the VM's cloud-init NoCloud or ConfigDrive volume (whatever its
+  // name). A ConfigDrive is Ignition only when it carries an Ignition config.
+  const userDataVolume = findUserDataVolume(resource.spec?.template?.spec?.volumes);
+  // The mode is read from the data once, when the form opens, and then only changed by the Mode
+  // radio: guessing it from the data on every change would flip the editor while the user edits
+  // (e.g. clearing the Ignition text, or moving cloud-init user data to a Secret).
+  const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
+    userDataVolume?.mode ?? 'cloudInit'
   );
-  const ignitionVolume = resource.spec?.template?.spec?.volumes?.find(
-    (v: KubeResourceBuilder) => v.cloudInitConfigDrive
-  );
+  // Read it again when the user-data volume is replaced from outside the form (the dialog
+  // reopened after a save, a template loaded by the wizard, the YAML editor), but not after the
+  // form's own edits, whose volume objects are remembered here
+  const ownUserDataVolumes = React.useRef(new WeakSet<object>());
+  const [modeReadFor, setModeReadFor] = useState<object | undefined>(userDataVolume?.volume);
+  /** Volumes with the user-data volume replaced by the form (remembered as the form's own). */
+  const ownUserData = (volumes: KubeResourceBuilder[]) => {
+    const found = findUserDataVolume(volumes);
+    if (found) ownUserDataVolumes.current.add(found.volume);
+    return volumes;
+  };
+  /**
+   * Template spec changes for new user-data volumes: the volumes, and a disk for the user-data
+   * volume when it has none (a volume without a disk is never attached to the guest).
+   */
+  const withUserDataVolumes = (volumes: KubeResourceBuilder[]) => {
+    const own = ownUserData(volumes);
+    const found = findUserDataVolume(own);
+    const domain = resource.spec?.template?.spec?.domain;
+    const disks: KubeResourceBuilder[] = domain?.devices?.disks || [];
+    if (!found || disks.some(d => d.name === found.volume.name)) return { volumes: own };
+    return {
+      volumes: own,
+      domain: {
+        ...domain,
+        devices: {
+          ...domain?.devices,
+          disks: [...disks, { name: found.volume.name, disk: { bus: 'virtio' } }],
+        },
+      },
+    };
+  };
+  // Ignition is only ever on a ConfigDrive
+  const userDataMode =
+    userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
+  const cloudInitSource =
+    userDataVolume && userDataMode === 'cloudInit'
+      ? userDataVolume.volume[userDataVolume.key]
+      : undefined;
+  const ignitionSource =
+    userDataVolume && userDataMode === 'ignition'
+      ? userDataVolume.volume.cloudInitConfigDrive
+      : undefined;
 
   // Parse Cloud-Init data
-  const cloudInitUserData = cloudInitVolume?.cloudInitNoCloud?.userData || '';
-  const cloudInitUserDataBase64 = cloudInitVolume?.cloudInitNoCloud?.userDataBase64 || '';
-  const cloudInitNetworkData = cloudInitVolume?.cloudInitNoCloud?.networkData || '';
-  const cloudInitNetworkDataBase64 = cloudInitVolume?.cloudInitNoCloud?.networkDataBase64 || '';
-  const cloudInitUserDataSecret = cloudInitVolume?.cloudInitNoCloud?.secretRef?.name || '';
-  const cloudInitNetworkDataSecret =
-    cloudInitVolume?.cloudInitNoCloud?.networkDataSecretRef?.name || '';
+  const cloudInitUserData = cloudInitSource?.userData || '';
+  const cloudInitUserDataBase64 = cloudInitSource?.userDataBase64 || '';
+  const cloudInitNetworkData = cloudInitSource?.networkData || '';
+  const cloudInitNetworkDataBase64 = cloudInitSource?.networkDataBase64 || '';
+  const cloudInitUserDataSecret = cloudInitSource?.secretRef?.name || '';
+  const cloudInitNetworkDataSecret = cloudInitSource?.networkDataSecretRef?.name || '';
 
   // Parse Ignition data
-  const ignitionData = ignitionVolume?.cloudInitConfigDrive?.userData || '';
-  const ignitionDataBase64 = ignitionVolume?.cloudInitConfigDrive?.userDataBase64 || '';
-  const ignitionDataSecret = ignitionVolume?.cloudInitConfigDrive?.secretRef?.name || '';
+  const ignitionData = ignitionSource?.userData || '';
+  const ignitionDataBase64 = ignitionSource?.userDataBase64 || '';
+  const ignitionDataSecret = ignitionSource?.secretRef?.name || '';
 
   // Local state for UI interactions (disk form, user data types, etc.)
   const [cloudInitUserDataType, setCloudInitUserDataType] = useState<
@@ -827,6 +872,23 @@ export default function VMFormFull({
   const [ignitionDataType, setIgnitionDataType] = useState<'inline' | 'base64' | 'secret'>(
     ignitionDataSecret ? 'secret' : ignitionDataBase64 ? 'base64' : 'inline'
   );
+  /** Set the inline/base64/Secret choices from a user-data source (when another one is shown). */
+  function resetDataTypes(source: KubeResourceBuilder | undefined) {
+    const userType = source?.secretRef ? 'secret' : source?.userDataBase64 ? 'base64' : 'inline';
+    setCloudInitUserDataType(userType);
+    setIgnitionDataType(userType);
+    setCloudInitNetworkDataType(
+      source?.networkDataSecretRef ? 'secret' : source?.networkDataBase64 ? 'base64' : 'inline'
+    );
+  }
+  // A user-data volume replaced from outside the form: read its mode and data types again
+  if (userDataVolume?.volume !== modeReadFor) {
+    setModeReadFor(userDataVolume?.volume);
+    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
+      setChosenUserDataMode(userDataVolume.mode);
+      resetDataTypes(userDataVolume.volume[userDataVolume.key]);
+    }
+  }
   const [showDiskForm, setShowDiskForm] = useState(false);
   const [diskEditIndex, setDiskEditIndex] = useState<number | null>(null);
   const [diskFormData, setDiskFormData] = useState<AdditionalDisk>({
@@ -2567,47 +2629,46 @@ export default function VMFormFull({
   };
 
   const handleUserDataModeChange = (mode: 'cloudInit' | 'ignition') => {
+    setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter(
-      (v: KubeResourceBuilder) => !v.cloudInitNoCloud && !v.cloudInitConfigDrive
+    const current = findUserDataVolume(volumes);
+    // User data in a Secret cannot be converted or inspected: keep it and only change the editor
+    // (a ConfigDrive can carry either kind)
+    const currentSource = current?.volume[current.key];
+    if (currentSource?.secretRef) {
+      resetDataTypes(currentSource);
+      // Ignition needs a ConfigDrive: move the source (with its Secret) there; otherwise keep it
+      if (mode === 'ignition' && current?.key === 'cloudInitNoCloud') {
+        updateTemplateSpec({
+          volumes: ownUserData(
+            volumes.map((v: KubeResourceBuilder, i: number) =>
+              i === current.index ? { name: v.name, cloudInitConfigDrive: currentSource } : v
+            )
+          ),
+        });
+      }
+      return;
+    }
+    resetDataTypes(undefined); // the new data below is inline
+    // Keep the volume's name (its disk refers to it) and position; replace only its source
+    const volumeName = current?.volume.name || DEFAULT_USER_DATA_VOLUME;
+    const newVolume =
+      mode === 'cloudInit'
+        ? { name: volumeName, cloudInitNoCloud: { userData: '#cloud-config\n' } }
+        : {
+            name: volumeName,
+            cloudInitConfigDrive: { userData: '{"ignition": {"version": "3.3.0"}}' },
+          };
+    const newVolumes = ownUserData(
+      current
+        ? volumes.map((v: KubeResourceBuilder, i: number) => (i === current.index ? newVolume : v))
+        : [...volumes, newVolume]
     );
 
-    // Also ensure cloudinitdisk exists in devices.disks
+    // Also ensure the user-data volume has a disk
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
-    const hasCloudInitDisk = disks.some((d: KubeResourceBuilder) => d.name === 'cloudinitdisk');
-
-    const newVolumes =
-      mode === 'cloudInit'
-        ? [
-            ...otherVolumes,
-            {
-              name: 'cloudinitdisk',
-              cloudInitNoCloud: {
-                userData: '#cloud-config\n',
-              },
-            },
-          ]
-        : [
-            ...otherVolumes,
-            {
-              name: 'cloudinitdisk',
-              cloudInitConfigDrive: {
-                userData: '{"ignition": {"version": "3.3.0"}}',
-              },
-            },
-          ];
-
-    const newDisks = hasCloudInitDisk
-      ? disks
-      : [
-          ...disks,
-          {
-            name: 'cloudinitdisk',
-            disk: {
-              bus: 'virtio',
-            },
-          },
-        ];
+    const hasDisk = disks.some((d: KubeResourceBuilder) => d.name === volumeName);
+    const newDisks = hasDisk ? disks : [...disks, { name: volumeName, disk: { bus: 'virtio' } }];
 
     onChange({
       ...resource,
@@ -2631,82 +2692,37 @@ export default function VMFormFull({
     });
   };
 
+  // The handlers below edit the VM's own user-data volume (name, position and other fields kept)
   const handleCloudInitUserDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitNoCloud);
-    const existingCloudInit = volumes.find((v: KubeResourceBuilder) => v.cloudInitNoCloud);
-
-    const cloudInitConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitNoCloud: {
-        ...(existingCloudInit?.cloudInitNoCloud || {}),
-      },
-    };
-
-    if (type === 'secret') {
-      cloudInitConfig.cloudInitNoCloud.secretRef = { name: data };
-      delete cloudInitConfig.cloudInitNoCloud.userData;
-      delete cloudInitConfig.cloudInitNoCloud.userDataBase64;
-    } else if (type === 'base64') {
-      cloudInitConfig.cloudInitNoCloud.userDataBase64 = data;
-      delete cloudInitConfig.cloudInitNoCloud.userData;
-      delete cloudInitConfig.cloudInitNoCloud.secretRef;
-    } else {
-      cloudInitConfig.cloudInitNoCloud.userData = data;
-      delete cloudInitConfig.cloudInitNoCloud.userDataBase64;
-      delete cloudInitConfig.cloudInitNoCloud.secretRef;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, cloudInitConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'userData', type, data)
+        )
+      )
+    );
   };
 
   const handleCloudInitNetworkDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitNoCloud);
-    const existingCloudInit = volumes.find((v: KubeResourceBuilder) => v.cloudInitNoCloud);
-
-    const cloudInitConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitNoCloud: {
-        ...(existingCloudInit?.cloudInitNoCloud || {}),
-      },
-    };
-
-    if (type === 'secret') {
-      cloudInitConfig.cloudInitNoCloud.networkDataSecretRef = { name: data };
-      delete cloudInitConfig.cloudInitNoCloud.networkData;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataBase64;
-    } else if (type === 'base64') {
-      cloudInitConfig.cloudInitNoCloud.networkDataBase64 = data;
-      delete cloudInitConfig.cloudInitNoCloud.networkData;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataSecretRef;
-    } else {
-      cloudInitConfig.cloudInitNoCloud.networkData = data;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataBase64;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataSecretRef;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, cloudInitConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'networkData', type, data)
+        )
+      )
+    );
   };
 
   const handleIgnitionDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitConfigDrive);
-
-    const ignitionConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitConfigDrive: {},
-    };
-
-    if (type === 'secret') {
-      ignitionConfig.cloudInitConfigDrive.secretRef = { name: data };
-    } else if (type === 'base64') {
-      ignitionConfig.cloudInitConfigDrive.userDataBase64 = data;
-    } else {
-      ignitionConfig.cloudInitConfigDrive.userData = data;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, ignitionConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(
+          resource.spec?.template?.spec?.volumes,
+          source => setDataField(source, 'userData', type, data),
+          'cloudInitConfigDrive'
+        )
+      )
+    );
   };
 
   return (
@@ -3640,7 +3656,9 @@ export default function VMFormFull({
               {/* CloudInit Disk (readonly) */}
               <TableRow>
                 <TableCell>
-                  <Typography variant="body2">cloudinitdisk</Typography>
+                  <Typography variant="body2">
+                    {userDataVolume?.volume.name || DEFAULT_USER_DATA_VOLUME}
+                  </Typography>
                 </TableCell>
                 <TableCell>
                   <Typography variant="body2" color="text.secondary">
@@ -5652,7 +5670,11 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Cloud-Init (CloudInitNoCloud) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
+                      {/* The volume type actually used: cloud-init can also be on a ConfigDrive */}
+                      Cloud-Init (
+                      {userDataVolume?.key === 'cloudInitConfigDrive'
+                        ? 'ConfigDrive'
+                        : 'NoCloud'}) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
                     </>
                   }
                 />
@@ -5661,8 +5683,7 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Ignition (CloudInitConfigDrive){' '}
-                      <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
+                      Ignition (ConfigDrive) <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
                     </>
                   }
                 />
