@@ -38,13 +38,20 @@ interface RestoreDialogProps {
   namespace: string;
 }
 
-type RestorePhase = 'Unknown' | 'InProgress' | 'Succeeded' | 'Failed';
+// 'Undetermined': we stopped watching (poll error or timeout) without seeing a final
+// condition, so the restore may still be running.
+type RestorePhase = 'Unknown' | 'InProgress' | 'Succeeded' | 'Failed' | 'Undetermined';
 
 const PHASE_INFO: Record<string, { label: string; color: string; icon: string }> = {
   InProgress: { label: 'Restoring...', color: '#2196f3', icon: 'mdi:restore' },
   Succeeded: { label: 'Restore completed', color: '#3e8635', icon: 'mdi:check-circle' },
   Failed: { label: 'Restore failed', color: '#c9190b', icon: 'mdi:alert-circle' },
   Unknown: { label: 'Initializing...', color: '#78909c', icon: 'mdi:help-circle-outline' },
+  Undetermined: {
+    label: 'Restore status unknown',
+    color: '#f0ab00',
+    icon: 'mdi:help-circle-outline',
+  },
 };
 
 type ReadinessPolicy = 'StopTarget' | 'WaitGracePeriod' | 'FailImmediate';
@@ -157,19 +164,21 @@ export default function RestoreDialog({
           } else if (progressing?.status === 'True') {
             setRestorePhase('InProgress');
           }
-        } catch {
+        } catch (e: unknown) {
           if (!mountedRef.current) return;
           stopPolling();
-          setRestoreName(null);
-          setRestorePhase('Unknown');
+          // Keep tracking the restore we created: it may still be running, so do not
+          // send the user back to the form (a second click would start another restore).
+          setRestorePhase('Undetermined');
+          setRestoreDetail(`Could not read the restore status: ${safeError(e, 'restore-poll')}`);
         }
       }, 3000);
 
       pollTimeoutRef.current = setTimeout(() => {
         if (!mountedRef.current) return;
         stopPolling();
-        setRestorePhase('Failed');
-        setRestoreDetail('Timed out waiting for restore to complete');
+        setRestorePhase('Undetermined');
+        setRestoreDetail('Stopped waiting after 10 minutes');
       }, 600000);
     },
     [namespace, stopPolling, enqueueSnackbar]
@@ -187,6 +196,35 @@ export default function RestoreDialog({
     }
 
     setCreating(true);
+
+    // Restoring to a new VM must not overwrite an unrelated existing VM with that name.
+    if (restoreMode === 'new') {
+      try {
+        await ApiProxy.request(
+          `/apis/kubevirt.io/v1/namespaces/${encodeURIComponent(
+            namespace
+          )}/virtualmachines/${encodeURIComponent(targetVmName)}`
+        );
+        enqueueSnackbar(`A VM named "${targetVmName}" already exists. Choose another name.`, {
+          variant: 'error',
+        });
+        setCreating(false);
+        return;
+      } catch (e: unknown) {
+        if ((e as { status?: number })?.status !== 404) {
+          enqueueSnackbar(
+            `Could not check whether VM "${targetVmName}" exists: ${safeError(
+              e,
+              'restore-target-check'
+            )}`,
+            { variant: 'error' }
+          );
+          setCreating(false);
+          return;
+        }
+      }
+    }
+
     const randomSuffix = Math.random().toString(36).substring(2, 7);
     const restoreResourceName =
       `restore-${snapshotName}-${randomSuffix}`.substring(0, 63).replace(/-+$/, '') ||
@@ -245,6 +283,7 @@ export default function RestoreDialog({
     namespace,
     restoreMode,
     readinessPolicy,
+    usePrefix,
     enqueueSnackbar,
     pollRestore,
   ]);
@@ -262,7 +301,8 @@ export default function RestoreDialog({
 
   const isTracking = !!restoreName;
   const phaseInfo = PHASE_INFO[restorePhase] || PHASE_INFO.Unknown;
-  const isComplete = restorePhase === 'Succeeded' || restorePhase === 'Failed';
+  const isComplete =
+    restorePhase === 'Succeeded' || restorePhase === 'Failed' || restorePhase === 'Undetermined';
 
   if (!open) return null;
 
@@ -375,6 +415,13 @@ export default function RestoreDialog({
                     {targetVmName}
                   </Link>{' '}
                   has been restored from snapshot <strong>{snapshotName}</strong>.
+                </Alert>
+              )}
+
+              {restorePhase === 'Undetermined' && (
+                <Alert severity="warning" sx={{ mt: 2 }}>
+                  The restore may still be running. Check the status of VirtualMachineRestore{' '}
+                  <strong>{restoreName}</strong> before retrying.
                 </Alert>
               )}
 

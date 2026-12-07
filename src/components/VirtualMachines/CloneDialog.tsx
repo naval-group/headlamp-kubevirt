@@ -274,6 +274,7 @@ export default function CloneDialog({ open, onClose, vmName, namespace }: CloneD
     annotationFilters,
     stripMAC,
     stripFirmwareUUID,
+    volumeNamePolicy,
     enqueueSnackbar,
     pollClone,
   ]);
