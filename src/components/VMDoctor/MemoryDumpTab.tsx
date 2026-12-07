@@ -2119,16 +2119,15 @@ export default function MemoryDumpTab({
                       vol3 @ {analysisPodName}
                     </Typography>
                     {terminalStatus === 'disconnected' && (
-                      <Tooltip title="Reconnect" arrow>
-                        <IconButton
-                          size="small"
-                          aria-label="Reconnect"
-                          onClick={() => terminalRef.current?.reconnect()}
-                          sx={{ p: 0.25 }}
-                        >
-                          <Icon icon="mdi:refresh" width={14} />
-                        </IconButton>
-                      </Tooltip>
+                      <Button
+                        size="small"
+                        variant="contained"
+                        onClick={() => terminalRef.current?.reconnect()}
+                        startIcon={<Icon icon="mdi:refresh" width={14} />}
+                        sx={{ py: 0, px: 1, fontSize: '0.7rem', minWidth: 0 }}
+                      >
+                        Reconnect
+                      </Button>
                     )}
                   </Box>
                   <Box flex={1} />

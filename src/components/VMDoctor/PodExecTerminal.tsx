@@ -171,7 +171,9 @@ const PodExecTerminal = React.forwardRef<PodExecTerminalHandle, PodExecTerminalP
         connectCb: () => setStatus('connected'),
         failCb: () => {
           setStatus('disconnected');
-          xtermRef.current?.xterm.writeln('\r\n\x1b[31mConnection lost.\x1b[0m');
+          xtermRef.current?.xterm.writeln(
+            '\r\n\x1b[31mConnection lost.\x1b[0m Press Reconnect above, or come back to this tab, to open a new shell.'
+          );
         },
       });
 
@@ -189,6 +191,20 @@ const PodExecTerminal = React.forwardRef<PodExecTerminalHandle, PodExecTerminalP
         window.removeEventListener('resize', resizeHandler);
       };
     }, [podName, namespace, container, terminalEl, reconnectKey]);
+
+    // Browsers and proxies drop idle websockets while the tab is in the background:
+    // open a new shell when the user comes back to a disconnected terminal.
+    const statusRef = useRef(status);
+    statusRef.current = status;
+    useEffect(() => {
+      const onVisible = () => {
+        if (document.visibilityState === 'visible' && statusRef.current === 'disconnected') {
+          setReconnectKey(k => k + 1);
+        }
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      return () => document.removeEventListener('visibilitychange', onVisible);
+    }, []);
 
     // Notify parent of status changes
     useEffect(() => {
