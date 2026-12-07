@@ -5,10 +5,12 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Chip,
   CircularProgress,
   Divider,
   FormControl,
+  FormControlLabel,
   IconButton,
   InputLabel,
   LinearProgress,
@@ -121,6 +123,17 @@ except Exception as e:
 PY
 fi
 exec sleep infinity`;
+
+/**
+ * Hugepage page size when the VM's guest memory is backed by hugepages, else ''.
+ * KubeVirt then gives the launcher pod only its overhead (~300Mi) as normal memory. Dumping a
+ * large hugepage guest (8Gi on KubeVirt 1.10) gets virt-launcher killed and the VM restarted;
+ * memory headroom (limits.memory above memory.guest) avoids it.
+ */
+export function hugepagesPageSize(domain: unknown): string {
+  const d = domain as { memory?: { hugepages?: { pageSize?: string } } } | undefined;
+  return d?.memory?.hugepages?.pageSize || '';
+}
 
 /** vol-qemu state from the analysis container's log: null until the start script has reported. */
 export function volQemuState(log: string): 'image' | 'downloaded' | 'missing' | null {
@@ -763,6 +776,12 @@ export default function MemoryDumpTab({
       ?.domain?.resources?.requests?.memory ||
     vmItem?.jsonData?.spec?.template?.spec?.domain?.resources?.requests?.memory ||
     vmMemory;
+  // Prefer the running VMI: it is what will be dumped
+  const hugepages = hugepagesPageSize(
+    (vmiData?.spec as { domain?: unknown } | undefined)?.domain ||
+      vmItem?.jsonData?.spec?.template?.spec?.domain
+  );
+  const [hugepagesAccepted, setHugepagesAccepted] = useState(false);
   const [cdiOverhead, setCdiOverhead] = useState<
     { global?: string; storageClass?: Record<string, string> } | null | undefined
   >(undefined);
@@ -2610,10 +2629,40 @@ export default function MemoryDumpTab({
                   ))}
                 </Select>
               </FormControl>
+              {hugepages && (
+                <Alert severity="warning" sx={{ fontSize: '0.75rem', py: 0.5 }}>
+                  This VM's memory ({vmMemory}) uses {hugepages} hugepages, so its launcher pod only
+                  has its overhead (about 300Mi) as normal memory. On larger hugepage VMs (seen at
+                  8Gi) the launcher is killed during the dump and the <strong>VM restarts</strong>.
+                  Giving the VM headroom avoids it: <code>resources.limits.memory</code> above{' '}
+                  <code>memory.guest</code> (needs a restart).
+                  <FormControlLabel
+                    sx={{ display: 'flex', mt: 0.5 }}
+                    control={
+                      <Checkbox
+                        size="small"
+                        checked={hugepagesAccepted}
+                        onChange={e => setHugepagesAccepted(e.target.checked)}
+                      />
+                    }
+                    label={
+                      <Typography sx={{ fontSize: '0.75rem' }}>
+                        Dump anyway: the VM may restart
+                      </Typography>
+                    }
+                  />
+                </Alert>
+              )}
               <Button
                 variant="contained"
                 onClick={triggerDump}
-                disabled={loading || !pvcName.trim() || !isRunning || !!dumpSizeError}
+                disabled={
+                  loading ||
+                  !pvcName.trim() ||
+                  !isRunning ||
+                  !!dumpSizeError ||
+                  (!!hugepages && !hugepagesAccepted)
+                }
                 startIcon={
                   loading ? (
                     <CircularProgress size={14} />

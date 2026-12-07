@@ -24,6 +24,7 @@ import MemoryDumpTab, {
   buildAnalysisPod,
   fetchLiveKernel,
   fsOverheadFor,
+  hugepagesPageSize,
   isfPullError,
   isOwnAnalysisPod,
   previousDumpAction,
@@ -466,5 +467,40 @@ describe('vol-qemu', () => {
     expect(volQemuState('vol-qemu: in image\n')).toBe('image');
     expect(volQemuState('vol-qemu: downloaded sha256:abc\n')).toBe('downloaded');
     expect(volQemuState('vol-qemu: download failed: timeout\nvol-qemu: missing\n')).toBe('missing');
+  });
+});
+
+describe('hugepages warning', () => {
+  it('detects hugepage-backed guest memory', () => {
+    expect(hugepagesPageSize({ memory: { guest: '8Gi', hugepages: { pageSize: '1Gi' } } })).toBe(
+      '1Gi'
+    );
+    expect(hugepagesPageSize({ memory: { guest: '8Gi' } })).toBe('');
+    expect(hugepagesPageSize(undefined)).toBe('');
+  });
+
+  it('blocks Dump on a hugepage VM until the restart risk is accepted', async () => {
+    const hpVmi = {
+      status: { phase: 'Running' },
+      spec: { domain: { memory: { guest: '8Gi', hugepages: { pageSize: '1Gi' } } } },
+    };
+    render(
+      <SnackbarProvider>
+        <MemoryDumpTab vmName={VM} namespace={NS} vmiData={hpVmi as any} />
+      </SnackbarProvider>
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+    expect(await screen.findByText(/VM restarts/)).toBeInTheDocument();
+    const dump = screen.getByRole('button', { name: /^Dump$/ });
+    expect(dump).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Dump anyway/ }));
+    expect(dump).toBeEnabled();
+  });
+
+  it('shows no warning for a VM without hugepages', async () => {
+    render(tab());
+    fireEvent.click(await screen.findByRole('button', { name: /New Dump/ }));
+    await screen.findByRole('button', { name: /^Dump$/ });
+    expect(screen.queryByText(/VM restarts/)).not.toBeInTheDocument();
   });
 });
