@@ -45,14 +45,22 @@ import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { withVmDataVolumeNames } from '../../utils/launchTemplate';
 import { TOOLTIPS } from '../../utils/tooltips';
-import {
-  buildInterfacesAndNetworks,
-  duplicateInterfaceNames,
-  NetworkInterface,
-  nextInterfaceName,
-  readInterfaces,
-} from '../../utils/vmNetworks';
 import { withBootDvt, withoutBootSource } from '../../utils/vmBootDvt';
+import {
+  DEFAULT_USER_DATA_VOLUME,
+  findUserDataVolume,
+  setDataField,
+  withUserData,
+} from '../../utils/vmCloudInit';
+import {
+  FirmwareType,
+  readFirmwareType,
+  withCpuTopology,
+  withEfiPersistent,
+  withFirmwareType,
+  withNestedVirtualization,
+  withSimpleVcpus,
+} from '../../utils/vmCpuFirmware';
 import {
   diskSourceChanged,
   diskStorageChanged,
@@ -65,20 +73,12 @@ import {
   withDvtStorage,
 } from '../../utils/vmDisks';
 import {
-  FirmwareType,
-  readFirmwareType,
-  withCpuTopology,
-  withEfiPersistent,
-  withFirmwareType,
-  withNestedVirtualization,
-  withSimpleVcpus,
-} from '../../utils/vmCpuFirmware';
-import {
-  DEFAULT_USER_DATA_VOLUME,
-  findUserDataVolume,
-  setDataField,
-  withUserData,
-} from '../../utils/vmCloudInit';
+  buildInterfacesAndNetworks,
+  duplicateInterfaceNames,
+  NetworkInterface,
+  nextInterfaceName,
+  readInterfaces,
+} from '../../utils/vmNetworks';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
