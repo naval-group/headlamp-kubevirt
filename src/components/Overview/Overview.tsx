@@ -23,6 +23,13 @@ import { formatBytes, PvcSizes, pvcSizes, vmStorageTotal } from '../../utils/vmS
 import MetricsEndpointConfig from '../common/MetricsEndpointConfig';
 import VirtualMachineInstanceMigration from '../Migrations/VirtualMachineInstanceMigration';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
+import {
+  instancetypeCpus,
+  InstancetypeLike,
+  isNamespacedInstancetype,
+  totalVcpus,
+  vmStatusBucket,
+} from './overviewCounts';
 
 type PromResult = PrometheusQueryResult['data']['result'][number];
 
@@ -37,6 +44,7 @@ const VM_STATUS_COLORS = {
 
 export default function VirtualizationOverview() {
   const [namespaces, setNamespaces] = useState<string[]>([]);
+  const [namespacesListed, setNamespacesListed] = useState(true);
   const [selectedNamespace, setSelectedNamespace] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<string>('30m');
   const metricsEndpoint = useMetricsEndpoint();
@@ -73,7 +81,8 @@ export default function VirtualizationOverview() {
           response?.items?.map((ns: { metadata: { name: string } }) => ns.metadata.name) || [];
         setNamespaces(['all', ...nsList]);
       })
-      .catch(() => {});
+      // Namespace users may not list namespaces: offer the namespaces of their VMs instead
+      .catch(() => setNamespacesListed(false));
   }, []);
 
   // Fetch metrics when endpoint is available
@@ -239,7 +248,8 @@ export default function VirtualizationOverview() {
     return () => clearInterval(interval);
   }, [selectedNamespace, timeRange, metricsEndpoint.available, metricsEndpoint.baseUrl]);
 
-  const { items: allVms } = VirtualMachine.useList();
+  // Lists the namespaces allowed in Headlamp's cluster settings when set, else all namespaces
+  const { items: allVms, errors: vmListErrors } = VirtualMachine.useList();
   const { items: migrations } = VirtualMachineInstanceMigration.useList();
 
   // Filter VMs by namespace
@@ -259,6 +269,15 @@ export default function VirtualizationOverview() {
       .join(',');
   }, [allVms]);
   const [pvcs, setPvcs] = useState<PvcSizes | null>(null);
+
+  // VM lists refused with 403: namespace users would otherwise see 0 VMs and no reason why
+  const forbiddenVmNamespaces = React.useMemo(() => {
+    const forbidden = (vmListErrors || []).filter(e => e?.status === 403);
+    return {
+      any: forbidden.length > 0,
+      namespaces: forbidden.map(e => e.namespace).filter((ns): ns is string => !!ns),
+    };
+  }, [vmListErrors]);
 
   React.useEffect(() => {
     if (!vmNamespaces) return;
@@ -310,25 +329,7 @@ export default function VirtualizationOverview() {
     const counts = { total: vms.length, running: 0, stopped: 0, error: 0, migrating: 0, paused: 0 };
 
     vms.forEach(vm => {
-      try {
-        const status = vm.status?.printableStatus?.toLowerCase();
-
-        if (status === 'running') {
-          counts.running++;
-        } else if (status === 'stopped' || status === 'halted') {
-          counts.stopped++;
-        } else if (status === 'paused') {
-          counts.paused++;
-        } else if (status === 'migrating') {
-          counts.migrating++;
-        } else if (status?.includes('error') || status?.includes('failed')) {
-          counts.error++;
-        } else {
-          counts.stopped++;
-        }
-      } catch (e) {
-        counts.stopped++;
-      }
+      counts[vmStatusBucket(vm.status?.printableStatus)]++;
     });
 
     return counts;
@@ -340,27 +341,69 @@ export default function VirtualizationOverview() {
     return migrations.filter(m => !m.isCompleted()).length;
   }, [migrations]);
 
+  // vCPUs of the instancetypes the VMs use: one list per kind in use, loaded once. A kind that
+  // cannot be listed leaves its VMs' CPU unknown (shown apart, not counted as 0).
+  const instancetypeKindsUsed = React.useMemo(() => {
+    const kinds = { cluster: false, namespaced: false };
+    (Array.isArray(allVms) ? allVms : []).forEach(vm => {
+      const instancetype = vm.jsonData?.spec?.instancetype;
+      if (!instancetype) return;
+      if (isNamespacedInstancetype(instancetype.kind)) kinds.namespaced = true;
+      else kinds.cluster = true;
+    });
+    return kinds;
+  }, [allVms]);
+  const [clusterInstancetypes, setClusterInstancetypes] = useState<InstancetypeLike[] | null>(null);
+  const [namespacedInstancetypes, setNamespacedInstancetypes] = useState<InstancetypeLike[] | null>(
+    null
+  );
+
+  React.useEffect(() => {
+    if (!instancetypeKindsUsed.cluster) return;
+    let cancelled = false;
+    ApiProxy.request('/apis/instancetype.kubevirt.io/v1beta1/virtualmachineclusterinstancetypes')
+      .then((resp: KubeListResponse<InstancetypeLike>) => {
+        if (!cancelled) setClusterInstancetypes(resp?.items || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instancetypeKindsUsed.cluster]);
+
+  React.useEffect(() => {
+    if (!instancetypeKindsUsed.namespaced) return;
+    let cancelled = false;
+    ApiProxy.request('/apis/instancetype.kubevirt.io/v1beta1/virtualmachineinstancetypes')
+      .then((resp: KubeListResponse<InstancetypeLike>) => {
+        if (!cancelled) setNamespacedInstancetypes(resp?.items || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [instancetypeKindsUsed.namespaced]);
+
+  const vcpuTotals = React.useMemo(
+    () =>
+      totalVcpus(
+        vms.map(vm => vm.jsonData),
+        instancetypeCpus(clusterInstancetypes, namespacedInstancetypes)
+      ),
+    [vms, clusterInstancetypes, namespacedInstancetypes]
+  );
+
   // Calculate total allocated resources from VM specs
   const totalResources = React.useMemo(() => {
     if (!vms || !Array.isArray(vms)) {
-      return { cpu: 0, memory: 0 };
+      return { memory: 0 };
     }
 
-    let totalCpu = 0;
     let totalMemory = 0;
 
     vms.forEach(vm => {
       try {
         const spec = vm.jsonData?.spec?.template?.spec;
-
-        // CPU cores (cores * sockets * threads)
-        const cpu = spec?.domain?.cpu;
-        if (cpu) {
-          const cores = cpu.cores || 1;
-          const sockets = cpu.sockets || 1;
-          const threads = cpu.threads || 1;
-          totalCpu += cores * sockets * threads;
-        }
 
         // Memory from domain.memory.guest
         const memStr = spec?.domain?.memory?.guest;
@@ -384,7 +427,6 @@ export default function VirtualizationOverview() {
     });
 
     return {
-      cpu: totalCpu,
       memory: totalMemory,
     };
   }, [vms]);
@@ -403,8 +445,8 @@ export default function VirtualizationOverview() {
               displayEmpty
             >
               <MenuItem value="all">All Namespaces</MenuItem>
-              {namespaces
-                .filter(ns => ns !== 'all')
+              {(namespacesListed ? namespaces : vmNamespaces.split(','))
+                .filter(ns => ns && ns !== 'all')
                 .map(ns => (
                   <MenuItem key={ns} value={ns}>
                     {ns}
@@ -425,6 +467,20 @@ export default function VirtualizationOverview() {
           </FormControl>
         </Box>
       </Box>
+
+      {forbiddenVmNamespaces.any &&
+        (forbiddenVmNamespaces.namespaces.length > 0 ? (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            VirtualMachines in {forbiddenVmNamespaces.namespaces.join(', ')} could not be read
+            (permission denied) and are not counted.
+          </Alert>
+        ) : (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            You are not allowed to list VirtualMachines in all namespaces, so none are counted here.
+            To see the VMs of your namespaces, set them as allowed namespaces in Headlamp&apos;s
+            cluster settings.
+          </Alert>
+        ))}
 
       {/* Metrics endpoint configuration */}
       {stats.total > 0 && !metricsEndpoint.available && !metricsEndpoint.loading && (
@@ -1299,11 +1355,17 @@ export default function VirtualizationOverview() {
                   }}
                 >
                   <Typography variant="h4" sx={{ fontWeight: 'bold', color: '#3e8635' }}>
-                    {totalResources.cpu}
+                    {vcpuTotals.vcpus}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    cores allocated across {stats.total} VMs
+                    cores allocated across {stats.total - vcpuTotals.unknown} VMs
                   </Typography>
+                  {vcpuTotals.unknown > 0 && (
+                    <Typography variant="caption" color="text.secondary">
+                      {vcpuTotals.unknown} VM{vcpuTotals.unknown === 1 ? '' : 's'} with unknown CPU
+                      (instance type not readable)
+                    </Typography>
+                  )}
                 </Box>
               </Box>
 
