@@ -44,6 +44,13 @@ import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { TOOLTIPS } from '../../utils/tooltips';
+import {
+  buildInterfacesAndNetworks,
+  duplicateInterfaceNames,
+  NetworkInterface,
+  nextInterfaceName,
+  readInterfaces,
+} from '../../utils/vmNetworks';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -90,16 +97,6 @@ function parseSizeToBytes(size: string): number {
 interface MetadataEntry {
   key: string;
   value: string;
-}
-
-interface NetworkInterface {
-  name: string;
-  type: 'pod' | 'nad';
-  binding: 'masquerade' | 'bridge' | 'passt';
-  nadName?: string;
-  model?: 'e1000e' | 'virtio';
-  macAddress?: string;
-  showAdvanced?: boolean;
 }
 
 interface AdditionalDisk {
@@ -362,33 +359,12 @@ export default function VMFormFull({
   const cpuSockets = cpuTopology?.sockets?.toString() || '1';
   const cpuThreads = cpuTopology?.threads?.toString() || '1';
 
-  // Network interfaces from resource
-  const currentNetworkInterfaces: NetworkInterface[] = React.useMemo(() => {
-    const interfaces = resource.spec?.template?.spec?.domain?.devices?.interfaces || [];
-    const networks = resource.spec?.template?.spec?.networks || [];
-
-    return interfaces.map((iface: KubeResourceBuilder, idx: number) => {
-      const network = networks[idx];
-      const isPod = !!network?.pod;
-      const nadName = network?.multus?.networkName;
-
-      // Detect binding type from interface spec
-      let binding: NetworkInterface['binding'] = 'masquerade';
-      if (iface.bridge !== undefined) binding = 'bridge';
-      else if (iface.passtBinding !== undefined) binding = 'passt';
-      else if (iface.masquerade !== undefined) binding = 'masquerade';
-
-      return {
-        name: iface.name || `net-${idx}`,
-        type: isPod ? ('pod' as const) : ('nad' as const),
-        binding,
-        nadName,
-        model: iface.model as 'e1000e' | 'virtio',
-        macAddress: iface.macAddress,
-        showAdvanced: false,
-      };
-    });
-  }, [resource.spec?.template?.spec]);
+  // Network interfaces from resource, each paired with the network of the same name
+  const currentNetworkInterfaces: NetworkInterface[] = React.useMemo(
+    () => readInterfaces(resource.spec?.template?.spec),
+    [resource.spec?.template?.spec]
+  );
+  const duplicateNames = duplicateInterfaceNames(currentNetworkInterfaces);
 
   // Run strategy
   const runStrategy = resource.spec?.runStrategy || 'Always';
@@ -1334,43 +1310,12 @@ export default function VMFormFull({
 
   // Network Interface handlers
   const handleNetworkInterfacesChange = (newInterfaces: NetworkInterface[]) => {
-    // Build interfaces and networks arrays
-    const interfaces = newInterfaces.map(iface => {
-      const interfaceObj: KubeResourceBuilder = {
-        name: iface.name,
-        model: iface.model || 'virtio',
-      };
-
-      if (iface.binding === 'passt') {
-        interfaceObj.passtBinding = {};
-      } else if (iface.binding === 'bridge') {
-        interfaceObj.bridge = {};
-      } else {
-        interfaceObj.masquerade = {};
-      }
-
-      if (iface.macAddress) {
-        interfaceObj.macAddress = iface.macAddress;
-      }
-
-      return interfaceObj;
-    });
-
-    const networks = newInterfaces.map(iface => {
-      if (iface.type === 'pod') {
-        return {
-          name: iface.name,
-          pod: {},
-        };
-      } else {
-        return {
-          name: iface.name,
-          multus: {
-            networkName: iface.nadName,
-          },
-        };
-      }
-    });
+    // Edit the VM's own interface/network objects: only what the user changed is replaced, so
+    // binding plugins, SR-IOV, PCI address, boot order, ports, ... are kept
+    const { interfaces, networks } = buildInterfacesAndNetworks(
+      newInterfaces,
+      resource.spec?.template?.spec
+    );
 
     // Update both interfaces and networks in a single onChange call
     onChange({
@@ -1396,10 +1341,16 @@ export default function VMFormFull({
   };
 
   const addNetworkInterface = () => {
-    const newName = `net-${currentNetworkInterfaces.length}`;
+    const newName = nextInterfaceName(currentNetworkInterfaces);
     const newInterfaces = [
       ...currentNetworkInterfaces,
-      { name: newName, type: 'nad' as const, binding: 'bridge' as const, model: 'virtio' as const },
+      {
+        name: newName,
+        type: 'nad' as const,
+        binding: 'bridge' as const,
+        bindingLabel: 'bridge',
+        model: 'virtio',
+      },
     ];
     handleNetworkInterfacesChange(newInterfaces);
   };
@@ -3234,6 +3185,14 @@ export default function VMFormFull({
                     value={iface.name}
                     onChange={e => updateNetworkInterface(index, { name: e.target.value })}
                     size="small"
+                    error={!iface.name || duplicateNames.has(iface.name)}
+                    helperText={
+                      !iface.name
+                        ? 'Name is required'
+                        : duplicateNames.has(iface.name)
+                        ? 'Name already used'
+                        : undefined
+                    }
                   />
                 </Grid>
                 <Grid item xs={3}>
@@ -3253,6 +3212,7 @@ export default function VMFormFull({
                           type: newType,
                           nadName: undefined,
                           binding: newType === 'pod' ? 'masquerade' : 'bridge',
+                          bindingLabel: newType === 'pod' ? 'masquerade' : 'bridge',
                           model: newType === 'nad' ? 'virtio' : undefined,
                         });
                       }}
@@ -3275,12 +3235,20 @@ export default function VMFormFull({
                   <FormControl fullWidth size="small">
                     <Select
                       value={iface.binding || 'masquerade'}
-                      onChange={e =>
+                      onChange={e => {
+                        const binding = e.target.value as NetworkInterface['binding'];
+                        // 'other' is the VM's own binding (e.g. a binding plugin): keep it as is
                         updateNetworkInterface(index, {
-                          binding: e.target.value as NetworkInterface['binding'],
-                        })
-                      }
+                          binding,
+                          bindingLabel: binding === 'other' ? iface.bindingLabel : binding,
+                        });
+                      }}
                     >
+                      {iface.binding === 'other' && (
+                        <MenuItem key="other" value="other">
+                          {iface.bindingLabel}
+                        </MenuItem>
+                      )}
                       {iface.type === 'pod'
                         ? [
                             <MenuItem key="masquerade" value="masquerade">
