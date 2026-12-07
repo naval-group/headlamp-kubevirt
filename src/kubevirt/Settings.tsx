@@ -442,10 +442,10 @@ export default function KubeVirtSettings() {
         setSidebarReloadWarnings([...sidebarReloadWarnings, changedSidebarFeature]);
       }
     } catch (error: unknown) {
-      console.error('Failed to update feature gates', error);
-      enqueueSnackbar('Failed to update feature gate.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update feature gate: ${safeError(error, 'feature-gates-update')}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -460,10 +460,13 @@ export default function KubeVirtSettings() {
         variant: 'success',
       });
     } catch (error: unknown) {
-      console.error('Failed to update common instance types', error);
-      enqueueSnackbar('Failed to update common instance types.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update common instance types: ${safeError(
+          error,
+          'common-instancetypes-update'
+        )}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -475,10 +478,10 @@ export default function KubeVirtSettings() {
       await kubeVirt.updateMemoryOvercommit(localMemoryOvercommit);
       enqueueSnackbar('Memory overcommit updated successfully', { variant: 'success' });
     } catch (error: unknown) {
-      console.error('Failed to update memory overcommit', error);
-      enqueueSnackbar('Failed to update memory overcommit.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update memory overcommit: ${safeError(error, 'memory-overcommit-update')}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -490,10 +493,10 @@ export default function KubeVirtSettings() {
       await kubeVirt.updateEvictionStrategy(localEvictionStrategy);
       enqueueSnackbar('Eviction strategy updated successfully', { variant: 'success' });
     } catch (error: unknown) {
-      console.error('Failed to update eviction strategy', error);
-      enqueueSnackbar('Failed to update eviction strategy.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update eviction strategy: ${safeError(error, 'eviction-strategy-update')}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -564,10 +567,10 @@ export default function KubeVirtSettings() {
         }
       );
     } catch (error: unknown) {
-      console.error('Failed to update monitoring config', error);
-      enqueueSnackbar('Failed to update monitoring config.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update monitoring config: ${safeError(error, 'monitoring-update')}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -587,10 +590,13 @@ export default function KubeVirtSettings() {
       await kubeVirt.updateLiveUpdateConfig(newLiveUpdateConfig);
       enqueueSnackbar('Live update configuration updated successfully', { variant: 'success' });
     } catch (error: unknown) {
-      console.error('Failed to update live update configuration', error);
-      enqueueSnackbar('Failed to update live update configuration.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update live update configuration: ${safeError(
+          error,
+          'live-update-config-update'
+        )}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
@@ -609,10 +615,10 @@ export default function KubeVirtSettings() {
       await kubeVirt.updateNetworkConfig(newNetworkConfig);
       enqueueSnackbar('Network configuration updated successfully', { variant: 'success' });
     } catch (error: unknown) {
-      console.error('Failed to update network configuration', error);
-      enqueueSnackbar('Failed to update network configuration.', {
-        variant: 'error',
-      });
+      enqueueSnackbar(
+        `Failed to update network configuration: ${safeError(error, 'network-config-update')}`,
+        { variant: 'error' }
+      );
     } finally {
       setUpdating(false);
     }
