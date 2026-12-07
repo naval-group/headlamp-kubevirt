@@ -82,6 +82,54 @@ export function previousDumpAction(
   return req.phase === 'Completed' || req.phase === 'Failed' ? 'release' : 'busy';
 }
 
+/**
+ * vol-qemu makes Volatility3 read KubeVirt's QEMU ELF dumps (plain `vol` cannot: it does not take
+ * the page tables from QEMU's CPU notes). It is published on its own, not in the default toolbox
+ * image, as one layer of ghcr.io/genesary/kernel-isf-oci:tools. The analysis pod downloads that
+ * layer when the image has no vol-qemu, pinned to this digest so no other content can be installed.
+ */
+export const VOL_QEMU_LAYER =
+  'sha256:f414cbc6722f50e1bf3ea3479138db8960e023c50292e2c14ac21211e808b380';
+/** Where the analysis pod puts a downloaded vol-qemu (on the writable /tmp emptyDir). */
+export const VOL_QEMU_DIR = '/tmp/bin';
+/** Toolbox image recipe shown when vol-qemu is neither in the image nor downloadable. */
+export const VOL_QEMU_DOCKERFILE = `FROM sk4la/volatility3:2.26
+COPY --from=ghcr.io/genesary/kernel-isf-oci:tools /vol-qemu /usr/local/bin/vol-qemu`;
+
+/**
+ * Analysis container start script: use vol-qemu from the image, else download the pinned layer
+ * (Python stdlib only), then idle. It logs one "vol-qemu: ..." line that the tab reads.
+ */
+export const VOL_QEMU_BOOTSTRAP = `if command -v vol-qemu >/dev/null 2>&1; then echo "vol-qemu: in image"; else python3 - <<'PY' || echo "vol-qemu: missing"
+import hashlib, io, json, os, sys, tarfile, urllib.request as u
+R, REPO = "https://ghcr.io", "genesary/kernel-isf-oci"
+D = "${VOL_QEMU_LAYER}"
+try:
+    t = json.load(u.urlopen(f"{R}/token?scope=repository:{REPO}:pull", timeout=20))["token"]
+    b = u.urlopen(u.Request(f"{R}/v2/{REPO}/blobs/{D}", headers={"Authorization": "Bearer " + t}), timeout=60).read()
+    if "sha256:" + hashlib.sha256(b).hexdigest() != D:
+        raise ValueError("digest mismatch")
+    data = tarfile.open(fileobj=io.BytesIO(b)).extractfile("vol-qemu").read()
+    os.makedirs("${VOL_QEMU_DIR}", exist_ok=True)
+    with open("${VOL_QEMU_DIR}/vol-qemu", "wb") as f:
+        f.write(data)
+    os.chmod("${VOL_QEMU_DIR}/vol-qemu", 0o755)
+    print("vol-qemu: downloaded " + D)
+except Exception as e:
+    print(f"vol-qemu: download failed: {e}")
+    sys.exit(1)
+PY
+fi
+exec sleep infinity`;
+
+/** vol-qemu state from the analysis container's log: null until the start script has reported. */
+export function volQemuState(log: string): 'image' | 'downloaded' | 'missing' | null {
+  if (/^vol-qemu: missing/m.test(log)) return 'missing';
+  if (/^vol-qemu: downloaded/m.test(log)) return 'downloaded';
+  if (/^vol-qemu: in image/m.test(log)) return 'image';
+  return null;
+}
+
 /** PVC annotation holding the guest kernel at the time of the dump, used to pick the symbols. */
 export const DUMP_KERNEL_ANNOTATION = 'headlamp-kubevirt/kernel-release';
 
@@ -566,7 +614,7 @@ export function buildAnalysisPod({
           name: 'vol3',
           image: forensic.toolboxImage,
           imagePullPolicy: forensic.toolboxImage.startsWith('localhost') ? 'Never' : 'IfNotPresent',
-          command: ['sleep', 'infinity'],
+          command: ['sh', '-c', VOL_QEMU_BOOTSTRAP],
           volumeMounts,
           securityContext: containerSecurityContext,
           env: [
@@ -657,6 +705,7 @@ export default function MemoryDumpTab({
 
   // Analysis pod state
   const [analysisPodName, setAnalysisPodName] = useState<string | null>(null);
+  const [volQemu, setVolQemu] = useState<'image' | 'downloaded' | 'missing' | null>(null);
   const [analysisPodContainer, setAnalysisPodContainer] = useState<string>('vol3');
   const [analysisPodStatus, setAnalysisPodStatus] = useState<
     'none' | 'creating' | 'waiting' | 'running' | 'failed' | 'deleting'
@@ -1432,6 +1481,39 @@ export default function MemoryDumpTab({
     ? selectedDumpPVC.activePhase === 'Completed'
     : selectedDumpPVC?.phase === 'Bound'; // non-active PVCs with data are Bound
   const showTerminal = analysisPodStatus === 'running' && showAnalysisTerminal && !!analysisPodName;
+
+  // Read the analysis container's start-script line: is vol-qemu available?
+  useEffect(() => {
+    setVolQemu(null);
+    if (analysisPodStatus !== 'running' || !analysisPodName) return;
+    let cancelled = false;
+    let tries = 0;
+    const check = async () => {
+      try {
+        const resp: string | { text?: () => Promise<string> } = await ApiProxy.request(
+          `/api/v1/namespaces/${namespace}/pods/${analysisPodName}/log?container=vol3&tailLines=20`,
+          { isJSON: false }
+        );
+        const text =
+          typeof resp === 'string' ? resp : resp?.text ? await resp.text() : String(resp);
+        const state = volQemuState(text);
+        if (cancelled) return;
+        if (state) {
+          setVolQemu(state);
+          return;
+        }
+      } catch {
+        // log not readable yet: try again
+      }
+      // The download can take up to ~80s (token + blob timeouts)
+      if (!cancelled && ++tries < 40) timer = setTimeout(check, 3000);
+    };
+    let timer: ReturnType<typeof setTimeout> = setTimeout(check, 1000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [analysisPodStatus, analysisPodName, namespace]);
   // Keep terminal mounted (display:none) once opened, so session survives tab switches
   const terminalMounted =
     terminalEverOpened && analysisPodStatus === 'running' && !!analysisPodName;
@@ -2012,6 +2094,23 @@ export default function MemoryDumpTab({
               </Box>
             )}
 
+            {analysisPodStatus === 'running' && volQemu === 'missing' && (
+              <Alert severity="warning" sx={{ flexShrink: 0 }}>
+                <Typography variant="body2" sx={{ mb: 0.5 }}>
+                  The toolbox image has no <code>vol-qemu</code>, and the pod could not download it
+                  (no internet access from the pod?). KubeVirt memory dumps need it: plain{' '}
+                  <code>vol</code> cannot read them, so the commands below will fail. Build a
+                  toolbox image with it and set it as the Toolbox Image in the plugin Settings:
+                </Typography>
+                <Box
+                  component="pre"
+                  sx={{ m: 0, p: 1, fontSize: '0.75rem', bgcolor: 'action.hover', borderRadius: 1 }}
+                >
+                  {VOL_QEMU_DOCKERFILE}
+                </Box>
+              </Alert>
+            )}
+
             {analysisPodStatus === 'running' && !showAnalysisTerminal && (
               <Box display="flex" alignItems="center" gap={1} flexShrink={0}>
                 <Button
@@ -2187,6 +2286,7 @@ export default function MemoryDumpTab({
                       namespace={namespace}
                       container={analysisPodContainer}
                       connectMessage="Connecting to Volatility3 analysis pod... Dump is at /dump/"
+                      shellInit={`export PATH=${VOL_QEMU_DIR}:$PATH`}
                       hideToolbar
                       onStatusChange={setTerminalStatus}
                     />

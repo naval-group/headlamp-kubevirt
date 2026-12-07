@@ -28,6 +28,9 @@ import MemoryDumpTab, {
   isOwnAnalysisPod,
   previousDumpAction,
   suggestPVCSize,
+  VOL_QEMU_BOOTSTRAP,
+  VOL_QEMU_LAYER,
+  volQemuState,
   waitForDeletion,
 } from './MemoryDumpTab';
 
@@ -438,5 +441,30 @@ describe('previousDumpAction', () => {
     expect(previousDumpAction({ claimName: 'a', phase: 'Failed' }, 'b')).toBe('release');
     expect(previousDumpAction({ claimName: 'a', phase: 'InProgress' }, 'b')).toBe('busy');
     expect(previousDumpAction({ claimName: 'a', phase: 'Dissociating' }, 'b')).toBe('busy');
+  });
+});
+
+describe('vol-qemu', () => {
+  it('the analysis container installs vol-qemu only from the pinned layer, then idles', () => {
+    const pod = buildAnalysisPod({
+      podName: 'p',
+      namespace: NS,
+      vmName: VM,
+      pvcName: PVC,
+      forensic: defaultForensicSettings,
+    }) as any;
+    const c = pod.spec.containers[0];
+    expect(c.command).toEqual(['sh', '-c', VOL_QEMU_BOOTSTRAP]);
+    expect(VOL_QEMU_BOOTSTRAP).toContain(`D = "${VOL_QEMU_LAYER}"`);
+    expect(VOL_QEMU_BOOTSTRAP).toContain('hashlib.sha256(b).hexdigest() != D');
+    expect(VOL_QEMU_BOOTSTRAP).toMatch(/exec sleep infinity$/);
+    expect(VOL_QEMU_LAYER).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it('reads the start script status from the log', () => {
+    expect(volQemuState('')).toBeNull();
+    expect(volQemuState('vol-qemu: in image\n')).toBe('image');
+    expect(volQemuState('vol-qemu: downloaded sha256:abc\n')).toBe('downloaded');
+    expect(volQemuState('vol-qemu: download failed: timeout\nvol-qemu: missing\n')).toBe('missing');
   });
 });
