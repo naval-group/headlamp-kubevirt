@@ -27,18 +27,12 @@ describe('metrics endpoint per cluster', () => {
     localStorage.clear();
     request.mockReset();
     request.mockImplementation(async (url: string) => {
-      if (url.startsWith('/api/v1/configmaps')) {
+      // The ConfigMap is read with a GET in the trusted namespaces (kubevirt first)
+      if (url === '/api/v1/namespaces/kubevirt/configmaps/headlamp-kubevirt-config') {
         const endpoint = configMaps[cluster ?? ''];
-        return {
-          items: endpoint
-            ? [
-                {
-                  metadata: { namespace: 'kubevirt' },
-                  data: { metricsEndpoint: endpoint },
-                },
-              ]
-            : [],
-        };
+        if (endpoint) {
+          return { metadata: { namespace: 'kubevirt' }, data: { metricsEndpoint: endpoint } };
+        }
       }
       if (url.includes('/api/v1/query')) return { status: 'success', data: { result: [] } };
       throw Object.assign(new Error('not found'), { status: 404 });
