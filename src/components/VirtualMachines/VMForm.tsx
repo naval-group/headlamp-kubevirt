@@ -18,6 +18,7 @@ import {
 import React, { useEffect, useState } from 'react';
 import { KubeListResponse } from '../../types';
 import DataSource from '../BootableVolumes/DataSource';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import VirtualMachineClusterPreference from '../Preferences/VirtualMachineClusterPreference';
 
@@ -34,21 +35,13 @@ interface VMFormProps {
 }
 
 export default function VMForm({ resource, onChange }: VMFormProps) {
-  const [namespaces, setNamespaces] = useState<string[]>([]);
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const { items: dataSources } = DataSource.useList();
   const { items: instanceTypes } = VirtualMachineClusterInstanceType.useList();
   const { items: preferences } = VirtualMachineClusterPreference.useList();
 
-  // Fetch namespaces and storage classes
+  // Fetch storage classes
   useEffect(() => {
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        const nsList = response?.items?.map(ns => ns.metadata.name) || [];
-        setNamespaces(nsList);
-      })
-      .catch(err => console.error('Failed to fetch namespaces:', err));
-
     ApiProxy.request('/apis/storage.k8s.io/v1/storageclasses')
       .then((response: KubeListResponse<KubeNamedItem>) => {
         const scList = response?.items?.map(sc => sc.metadata.name) || [];
@@ -223,21 +216,12 @@ export default function VMForm({ resource, onChange }: VMFormProps) {
           </Grid>
 
           <Grid item xs={12} md={6}>
-            <TextField
-              fullWidth
+            <NamespaceAutocomplete
               required
-              select
-              label="Namespace"
               value={resource.metadata?.namespace || 'default'}
-              onChange={e => updateMetadata('namespace', e.target.value)}
+              onChange={ns => updateMetadata('namespace', ns || 'default')}
               helperText="Namespace for the Virtual Machine"
-            >
-              {namespaces.map(ns => (
-                <MenuItem key={ns} value={ns}>
-                  {ns}
-                </MenuItem>
-              ))}
-            </TextField>
+            />
           </Grid>
 
           <Grid item xs={12}>

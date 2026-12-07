@@ -26,6 +26,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { buildCatalogConfigMap } from '../../utils/catalogLoader';
 import { getErrorMessage, safeIconColor } from '../../utils/catalogUtils';
 import { dumpYaml } from '../../utils/templateUtils';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 import { CatalogCategory, CatalogImage, CatalogImageTag } from '../DataImportCrons/imageCatalog';
 import VirtualMachineClusterPreference from '../Preferences/VirtualMachineClusterPreference';
 import IconPicker from './IconPicker';
@@ -64,7 +65,6 @@ export default function CreateCatalogEntryWizard({
   const [sourceType, setSourceType] = useState<'containerdisk' | 'http'>('containerdisk');
   const [registry, setRegistry] = useState('');
   const [namespace, setNamespace] = useState('default');
-  const [allNamespaces, setAllNamespaces] = useState<string[]>([]);
 
   // Step 2: Tags/versions
   const [tags, setTags] = useState<CatalogImageTag[]>([{ name: 'latest', default: true }]);
@@ -75,7 +75,6 @@ export default function CreateCatalogEntryWizard({
   const isEdit = !!initialEntry;
 
   useEffect(() => {
-    let cancelled = false;
     if (open) {
       setActiveStep(0);
       setCreating(false);
@@ -116,19 +115,7 @@ export default function CreateCatalogEntryWizard({
         setNamespace('default');
         setTags([{ name: 'latest', default: true }]);
       }
-
-      ApiProxy.request('/api/v1/namespaces')
-        .then((resp: { items?: Array<{ metadata: { name: string } }> }) => {
-          if (!cancelled) {
-            setAllNamespaces((resp?.items?.map(ns => ns.metadata.name) || []).sort());
-          }
-        })
-        .catch(err => console.warn('Failed to load namespaces:', err));
     }
-
-    return () => {
-      cancelled = true;
-    };
   }, [open]);
 
   const addTag = () => {
@@ -274,12 +261,11 @@ export default function CreateCatalogEntryWizard({
                   />
                 </Grid>
                 <Grid item xs={6}>
-                  <Autocomplete
+                  <NamespaceAutocomplete
                     size="small"
-                    options={allNamespaces}
+                    fullWidth={false}
                     value={namespace}
-                    onChange={(_e, val) => setNamespace(val || 'default')}
-                    renderInput={params => <TextField {...params} label="Namespace" />}
+                    onChange={ns => setNamespace(ns || 'default')}
                   />
                 </Grid>
                 <Grid item xs={12}>
