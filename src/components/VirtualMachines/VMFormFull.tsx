@@ -43,6 +43,7 @@ import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
+import { withVmDataVolumeNames } from '../../utils/launchTemplate';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
   buildInterfacesAndNetworks,
@@ -1071,9 +1072,20 @@ export default function VMFormFull({
   };
 
   // Handler functions
+  // The VM name the data disks' DataVolumes are named after (the last non-empty name)
+  const dataVolumeNameBase = React.useRef<string>(resource.metadata?.name || '');
   const handleNameChange = (value: string) => {
-    // Just update the name; the boot volume useEffect below keeps
-    // dataVolumeTemplates, volumes, and disks in sync automatically.
+    // The boot volume useEffect below keeps the boot DVT, volume and disk in sync. While
+    // creating, the other DVTs named after the VM (e.g. of a "Launch more like this" copy) are
+    // renamed too, so two copies of one VM do not share data disks.
+    if (!editMode && value) {
+      const spec = withVmDataVolumeNames(resource.spec, dataVolumeNameBase.current, value);
+      dataVolumeNameBase.current = value;
+      if (spec !== resource.spec) {
+        onChange({ ...resource, metadata: { ...resource.metadata, name: value }, spec });
+        return;
+      }
+    }
     updateMetadata({ name: value });
   };
 
