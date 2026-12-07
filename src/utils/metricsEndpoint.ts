@@ -1,6 +1,7 @@
 import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { currentCluster } from './currentCluster';
+import { getTrustedConfigNamespaces } from './trustedNamespaces';
 
 const CONFIGMAP_NAME = 'headlamp-kubevirt-config';
 const CONFIGMAP_KEY = 'metricsEndpoint';
@@ -93,42 +94,31 @@ export function metricsRequest(url: string, orgId?: string | null): Promise<any>
 
 // ── Read functions ─────────────────────────────────────────────────────
 
-/** Check known namespaces + KubeVirt namespace for the config ConfigMap. */
-async function readFromConfigMap(): Promise<{
+/**
+ * Read the config ConfigMap from the trusted namespaces only (KubeVirt namespace, then kubevirt,
+ * monitoring, headlamp); the first one with a metrics endpoint wins. ConfigMaps of the same name
+ * in other namespaces are ignored: anyone who can edit their own namespace can create one there.
+ */
+export async function readFromConfigMap(): Promise<{
   url: string | null;
   orgId: string | null;
   namespace: string | null;
 }> {
-  const namespacesToCheck = new Set(['kubevirt', 'monitoring', 'default', 'headlamp']);
-
-  // Also check the namespace where KubeVirt is actually installed
-  try {
-    const kvResp = (await ApiProxy.request('/apis/kubevirt.io/v1/kubevirts')) as {
-      items?: Array<{ metadata: { namespace: string } }>;
-    };
-    const kvNs = kvResp?.items?.[0]?.metadata?.namespace;
-    if (kvNs) namespacesToCheck.add(kvNs);
-  } catch {
-    // KubeVirt API not available, continue with defaults
-  }
-
-  // Use a label selector to find the ConfigMap across all namespaces in a single call
-  // This avoids 404 noise from probing individual namespaces
-  try {
-    const allCMs = (await ApiProxy.request(
-      `/api/v1/configmaps?fieldSelector=metadata.name=${CONFIGMAP_NAME}`
-    )) as { items?: Array<{ metadata: { namespace: string }; data?: Record<string, string> }> };
-    for (const cm of allCMs?.items || []) {
+  for (const ns of await getTrustedConfigNamespaces()) {
+    try {
+      const cm = (await ApiProxy.request(
+        `/api/v1/namespaces/${encodeURIComponent(ns)}/configmaps/${CONFIGMAP_NAME}`
+      )) as { data?: Record<string, string> };
       if (cm?.data?.[CONFIGMAP_KEY]) {
         return {
           url: cm.data[CONFIGMAP_KEY],
           orgId: cm.data[CONFIGMAP_ORGID_KEY] || null,
-          namespace: cm.metadata.namespace,
+          namespace: ns,
         };
       }
+    } catch {
+      // Not found or not readable in this namespace: try the next one
     }
-  } catch {
-    // ConfigMap API not accessible
   }
   return { url: null, orgId: null, namespace: null };
 }

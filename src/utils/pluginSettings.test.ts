@@ -256,11 +256,13 @@ describe('validateSettings (via getPluginSettings)', () => {
               isfSuffix: '-busybox',
             },
             guestfs: { image: '' },
+            catalog: { trustedNamespacesOnly: true },
           };
           savePluginSettings(settings);
           const loaded = getPluginSettings();
           expect(loaded.customLabelColumns).toEqual(columns);
           expect(loaded.forensic).toEqual(settings.forensic);
+          expect(loaded.catalog).toEqual(settings.catalog);
         }
       ),
       { numRuns: 200 }

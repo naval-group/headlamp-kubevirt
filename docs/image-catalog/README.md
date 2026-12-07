@@ -12,7 +12,9 @@ The plugin includes containerdisk images from quay.io that work out of the box w
 
 ## Custom catalog entries
 
-Custom images are stored as ConfigMaps with the label `headlamp-kubevirt.io/image-catalog: "true"`. The plugin discovers them across all namespaces and merges them into the catalog. If a custom entry has the same name as a built-in, the custom entry takes precedence.
+Custom images are stored as ConfigMaps with the label `headlamp-kubevirt.io/image-catalog: "true"`. The plugin discovers them across all namespaces and adds them to the catalog. Custom entries are shown with their namespace, for example "Rocky Linux (default)", so an entry created in one namespace cannot pass itself off as a built-in image or as another namespace's entry.
+
+To only load custom entries from trusted namespaces (the namespace KubeVirt is installed in, then `kubevirt`, `monitoring` and `headlamp`), turn on "Trusted namespaces only" on the catalog page. The setting is stored in the browser.
 
 ### Adding a custom image from the UI
 
@@ -178,9 +180,9 @@ kubectl edit configmap catalog-rocky-linux -n default
 kubectl delete configmap catalog-rocky-linux -n default
 ```
 
-## Overriding built-in images
+## Built-in images cannot be overridden
 
-If you create a custom entry with the same name as a built-in image (e.g., "Fedora"), your custom entry replaces the built-in one in the catalog. This lets you point built-in names to internal mirrors or different versions.
+A custom entry with the same name as a built-in image (e.g., "Fedora") does not replace the built-in one: both are shown, the custom one as "Fedora (namespace)". To point users at an internal mirror, create a custom entry and hide the built-in one (eye icon).
 
 ## Limitations
 
