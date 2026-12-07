@@ -2,6 +2,7 @@ import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import { StreamArgs, StreamResultsCb } from '@kinvolk/headlamp-plugin/lib/ApiProxy';
 import { KubeObject } from '@kinvolk/headlamp-plugin/lib/K8s/cluster';
 import { KubeCondition, VMVolume } from '../../types';
+import { assertNoDiskInspector } from '../../utils/diskInspector';
 import { findCondition } from '../../utils/statusColors';
 import VirtualMachineInstance from '../VirtualMachineInstance/VirtualMachineInstance';
 
@@ -42,6 +43,7 @@ class VirtualMachine extends KubeObject {
   }
 
   async start() {
+    await assertNoDiskInspector(this.getNamespace(), this.getName());
     return this.subresourceAction('virtualmachines', 'start');
   }
 
@@ -50,6 +52,7 @@ class VirtualMachine extends KubeObject {
   }
 
   async restart() {
+    await assertNoDiskInspector(this.getNamespace(), this.getName());
     return this.subresourceAction('virtualmachines', 'restart');
   }
 
