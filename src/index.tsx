@@ -60,6 +60,7 @@ import SnapshotList from './components/VirtualMachineSnapshot/List';
 import VMTemplateDetails from './components/VirtualMachineTemplate/Details';
 import VMTemplateList from './components/VirtualMachineTemplate/List';
 import KubeVirtSettings from './kubevirt/Settings';
+import { pollUntilFinalError } from './utils/apiErrors';
 import { currentCluster } from './utils/currentCluster';
 import {
   areFeatureGatesLoaded,
@@ -186,69 +187,68 @@ function KubeVirtUpdateWatcher() {
     if (!cluster) return;
     let active = true;
 
+    // Errors propagate to pollUntilFinalError, which stops on 403/404
     const checkForUpdates = async () => {
-      try {
-        const response = await ApiProxy.request('/apis/kubevirt.io/v1/kubevirts');
-        if (!active || currentCluster() !== cluster) return;
-        const items = response?.items || [];
-        if (items.length > 0) {
-          const kv = items[0];
-          const currentVersion = kv?.status?.observedKubeVirtVersion || '';
-          const targetVersion = kv?.status?.targetKubeVirtVersion || '';
-          const currentFeatureGates: string[] =
-            kv?.spec?.configuration?.developerConfiguration?.featureGates || [];
-          const currentDisabledFeatureGates: string[] =
-            kv?.spec?.configuration?.developerConfiguration?.disabledFeatureGates || [];
+      const response = await ApiProxy.request('/apis/kubevirt.io/v1/kubevirts');
+      if (!active || currentCluster() !== cluster) return;
+      const items = response?.items || [];
+      if (items.length > 0) {
+        const kv = items[0];
+        const currentVersion = kv?.status?.observedKubeVirtVersion || '';
+        const targetVersion = kv?.status?.targetKubeVirtVersion || '';
+        const currentFeatureGates: string[] =
+          kv?.spec?.configuration?.developerConfiguration?.featureGates || [];
+        const currentDisabledFeatureGates: string[] =
+          kv?.spec?.configuration?.developerConfiguration?.disabledFeatureGates || [];
 
-          // Store initial values on first check
-          if (initialVersionRef.current === null) {
-            initialVersionRef.current = currentVersion;
-            initialFeatureGatesRef.current = currentFeatureGates;
-            initialDisabledFeatureGatesRef.current = currentDisabledFeatureGates;
-            return;
-          }
-
-          // Check if KubeVirt is updating (target != observed)
-          if (targetVersion && targetVersion !== currentVersion) {
-            setUpdateMessage(`KubeVirt is updating to ${targetVersion}...`);
-            setShowReloadBanner(true);
-            return;
-          }
-
-          // Check if version changed from initial
-          if (currentVersion !== initialVersionRef.current) {
-            setUpdateMessage(`KubeVirt updated to ${currentVersion}. Reload recommended.`);
-            setShowReloadBanner(true);
-            return;
-          }
-
-          // Check if sidebar-affecting feature gates changed
-          const initialGates = initialFeatureGatesRef.current || [];
-          const initialDisabledGates = initialDisabledFeatureGatesRef.current || [];
-          const sidebarGatesChanged = SIDEBAR_AFFECTING_FEATURE_GATES.some(gate => {
-            const wasEnabled = initialGates.includes(gate);
-            const isEnabled = currentFeatureGates.includes(gate);
-            const wasDisabled = initialDisabledGates.includes(gate);
-            const isDisabled = currentDisabledFeatureGates.includes(gate);
-            return wasEnabled !== isEnabled || wasDisabled !== isDisabled;
-          });
-
-          if (sidebarGatesChanged) {
-            setUpdateMessage('KubeVirt configuration changed. Reload recommended.');
-            setShowReloadBanner(true);
-            return;
-          }
+        // Store initial values on first check
+        if (initialVersionRef.current === null) {
+          initialVersionRef.current = currentVersion;
+          initialFeatureGatesRef.current = currentFeatureGates;
+          initialDisabledFeatureGatesRef.current = currentDisabledFeatureGates;
+          return;
         }
-      } catch {}
+
+        // Check if KubeVirt is updating (target != observed)
+        if (targetVersion && targetVersion !== currentVersion) {
+          setUpdateMessage(`KubeVirt is updating to ${targetVersion}...`);
+          setShowReloadBanner(true);
+          return;
+        }
+
+        // Check if version changed from initial
+        if (currentVersion !== initialVersionRef.current) {
+          setUpdateMessage(`KubeVirt updated to ${currentVersion}. Reload recommended.`);
+          setShowReloadBanner(true);
+          return;
+        }
+
+        // Check if sidebar-affecting feature gates changed
+        const initialGates = initialFeatureGatesRef.current || [];
+        const initialDisabledGates = initialDisabledFeatureGatesRef.current || [];
+        const sidebarGatesChanged = SIDEBAR_AFFECTING_FEATURE_GATES.some(gate => {
+          const wasEnabled = initialGates.includes(gate);
+          const isEnabled = currentFeatureGates.includes(gate);
+          const wasDisabled = initialDisabledGates.includes(gate);
+          const isDisabled = currentDisabledFeatureGates.includes(gate);
+          return wasEnabled !== isEnabled || wasDisabled !== isDisabled;
+        });
+
+        if (sidebarGatesChanged) {
+          setUpdateMessage('KubeVirt configuration changed. Reload recommended.');
+          setShowReloadBanner(true);
+          return;
+        }
+      }
     };
 
-    // Check immediately and then every 10 seconds
-    checkForUpdates();
-    const intervalId = setInterval(checkForUpdates, 10000);
+    // Check immediately and then every 10 seconds. Stop for this cluster on 403/404 (no access,
+    // or no KubeVirt on this cluster): the answer will not change until the cluster does.
+    const stopPolling = pollUntilFinalError(checkForUpdates, 10000);
 
     return () => {
       active = false;
-      clearInterval(intervalId);
+      stopPolling();
     };
   }, [cluster]);
 
