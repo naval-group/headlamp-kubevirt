@@ -200,12 +200,20 @@ export default function CreateResourceDialog({
     }
   };
 
+  // Pending scroll to the first missing field; cancelled when the dialog closes or unmounts.
+  const scrollTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    if (!open) clearTimeout(scrollTimer.current);
+    return () => clearTimeout(scrollTimer.current);
+  }, [open]);
+
   // Save only when the resource passes `validate`; otherwise show the errors in the form.
   const validateAndSave = () => {
     if (validate && !isValid) {
       setShowErrors(true);
       // Scroll to the first missing mandatory field
-      setTimeout(() => {
+      clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => {
         const firstMissing = document.querySelector('[data-mandatory-empty="true"]');
         if (firstMissing) {
           firstMissing.scrollIntoView({ behavior: 'smooth', block: 'center' });
