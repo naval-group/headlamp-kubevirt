@@ -43,7 +43,42 @@ import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
+import { withVmDataVolumeNames } from '../../utils/launchTemplate';
 import { TOOLTIPS } from '../../utils/tooltips';
+import { withBootDvt, withoutBootSource } from '../../utils/vmBootDvt';
+import {
+  DEFAULT_USER_DATA_VOLUME,
+  findUserDataVolume,
+  setDataField,
+  withUserData,
+} from '../../utils/vmCloudInit';
+import {
+  FirmwareType,
+  readFirmwareType,
+  withCpuTopology,
+  withEfiPersistent,
+  withFirmwareType,
+  withNestedVirtualization,
+  withSimpleVcpus,
+} from '../../utils/vmCpuFirmware';
+import {
+  diskSourceChanged,
+  diskStorageChanged,
+  dvtsAfterRemovingVolume,
+  isBootOrCloudInitVolume,
+  isCloudInitVolume,
+  osDiskName,
+  updateDiskDevice,
+  volumePvcName,
+  withDvtStorage,
+} from '../../utils/vmDisks';
+import {
+  buildInterfacesAndNetworks,
+  duplicateInterfaceNames,
+  NetworkInterface,
+  nextInterfaceName,
+  readInterfaces,
+} from '../../utils/vmNetworks';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -52,6 +87,7 @@ import CatalogButton from '../DataImportCrons/CatalogButton';
 import ImageCatalogPicker, { CatalogSelection } from '../DataImportCrons/ImageCatalogPicker';
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import NetworkAttachmentDefinition from '../NetworkAttachmentDefinitions/NetworkAttachmentDefinition';
+import ExpandPvcDialog from './ExpandPvcDialog';
 import type { VMArchitecture } from './vmArchitecture';
 import {
   DEFAULT_VM_ARCHITECTURE,
@@ -92,16 +128,6 @@ interface MetadataEntry {
   value: string;
 }
 
-interface NetworkInterface {
-  name: string;
-  type: 'pod' | 'nad';
-  binding: 'masquerade' | 'bridge' | 'passt';
-  nadName?: string;
-  model?: 'e1000e' | 'virtio';
-  macAddress?: string;
-  showAdvanced?: boolean;
-}
-
 interface AdditionalDisk {
   name: string;
   sourceType:
@@ -133,6 +159,12 @@ interface AdditionalDisk {
   // For DataVolume import
   dataVolumeSourceType?: 'http' | 'registry' | 'blank' | 'upload';
   dataVolumeUrl?: string;
+  /** The device kind of an existing disk: the form keeps it (a lun stays a lun) */
+  deviceKind?: 'disk' | 'lun' | 'cdrom';
+  /** The DataVolume the disk's volume uses, if any */
+  dataVolumeName?: string;
+  /** Its template's source is one the form cannot edit (DataSource, s3, gcs, imageio, vddk...) */
+  unknownSource?: boolean;
 }
 
 interface NodeSelectorEntry {
@@ -221,6 +253,9 @@ export default function VMFormFull({
   // name changes, the matching volume and disk entries are always present and
   // correctly named — regardless of the order the user fills in the form.
   React.useEffect(() => {
+    // Editing an existing VM: its DataVolumes already exist under their current names, so the
+    // boot volume must not be renamed or re-added (that would clone a new OS disk on save)
+    if (editMode) return;
     const dvts = resource.spec?.dataVolumeTemplates;
     if (!dvts?.length) return;
 
@@ -244,6 +279,56 @@ export default function VMFormFull({
     const hasCorrectDisk = disks.some((d: KubeResourceBuilder) => d.name === expectedBootName);
 
     if (!dvtNeedsRename && hasCorrectVolume && hasCorrectDisk) return;
+
+    // A volume already uses the boot DVT under its current name (e.g. a VM copied with "Launch
+    // more like this"): rename the DVT and point that volume at the new name; keep its disk.
+    // The form's own boot volume and disk ("<old name>-boot-volume") are renamed with the DVT.
+    const referencing = volumes.findIndex(
+      (v: KubeResourceBuilder) => currentDvtName && v.dataVolume?.name === currentDvtName
+    );
+    if (referencing !== -1 && dvtNeedsRename) {
+      const renamedDvts = [...dvts];
+      renamedDvts[bootDvtIndex] = {
+        ...dvts[bootDvtIndex],
+        metadata: { ...dvts[bootDvtIndex].metadata, name: expectedBootName },
+      };
+      const oldVolumeName: string = volumes[referencing].name || '';
+      const ownVolume = oldVolumeName.endsWith('-boot-volume');
+      const renamedVolumes = volumes.map((v: KubeResourceBuilder, i: number) =>
+        i === referencing
+          ? {
+              ...v,
+              ...(ownVolume ? { name: expectedBootName } : {}),
+              dataVolume: { ...v.dataVolume, name: expectedBootName },
+            }
+          : v
+      );
+      const renamedDisks = ownVolume
+        ? disks.map((d: KubeResourceBuilder) =>
+            d.name === oldVolumeName ? { ...d, name: expectedBootName } : d
+          )
+        : disks;
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          dataVolumeTemplates: renamedDvts,
+          template: {
+            ...resource.spec?.template,
+            spec: {
+              ...resource.spec?.template?.spec,
+              domain: {
+                ...resource.spec?.template?.spec?.domain,
+                devices: { ...resource.spec?.template?.spec?.domain?.devices, disks: renamedDisks },
+              },
+              volumes: renamedVolumes,
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (referencing !== -1) return;
 
     // Remove any stale boot-volume entries
     const filteredVolumes = volumes.filter(
@@ -290,12 +375,11 @@ export default function VMFormFull({
   }, [resource.metadata?.name, resource.spec?.dataVolumeTemplates]);
 
   // Parse more state from resource
-  const bootSourceId = resource.spec?.dataVolumeTemplates?.[0]?.spec?.sourceRef?.name || '';
-
   // Detect boot source type from existing DVT
   const bootDvt = resource.spec?.dataVolumeTemplates?.find(
     (d: KubeResourceBuilder) => d.spec?.sourceRef || d.metadata?.name?.endsWith('-boot-volume')
   );
+  const bootSourceId = bootDvt?.spec?.sourceRef?.name || '';
   const derivedBootSourceType: string = bootDvt
     ? bootDvt.spec?.sourceRef
       ? 'dataSource'
@@ -348,7 +432,12 @@ export default function VMFormFull({
   const runStrategyValue = resource.spec?.runStrategy || 'Always';
 
   // Custom CPU/Memory
-  const customCpu = resource.spec?.template?.spec?.domain?.cpu?.cores?.toString() || '2';
+  // Simple mode shows the total vCPUs (cores x sockets x threads), which is what the VM gets
+  const vmCpu = resource.spec?.template?.spec?.domain?.cpu;
+  const customCpu =
+    vmCpu?.cores || vmCpu?.sockets || vmCpu?.threads
+      ? String((vmCpu.cores || 1) * (vmCpu.sockets || 1) * (vmCpu.threads || 1))
+      : '2';
   const customMemoryValue =
     resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
   const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
@@ -362,33 +451,12 @@ export default function VMFormFull({
   const cpuSockets = cpuTopology?.sockets?.toString() || '1';
   const cpuThreads = cpuTopology?.threads?.toString() || '1';
 
-  // Network interfaces from resource
-  const currentNetworkInterfaces: NetworkInterface[] = React.useMemo(() => {
-    const interfaces = resource.spec?.template?.spec?.domain?.devices?.interfaces || [];
-    const networks = resource.spec?.template?.spec?.networks || [];
-
-    return interfaces.map((iface: KubeResourceBuilder, idx: number) => {
-      const network = networks[idx];
-      const isPod = !!network?.pod;
-      const nadName = network?.multus?.networkName;
-
-      // Detect binding type from interface spec
-      let binding: NetworkInterface['binding'] = 'masquerade';
-      if (iface.bridge !== undefined) binding = 'bridge';
-      else if (iface.passtBinding !== undefined) binding = 'passt';
-      else if (iface.masquerade !== undefined) binding = 'masquerade';
-
-      return {
-        name: iface.name || `net-${idx}`,
-        type: isPod ? ('pod' as const) : ('nad' as const),
-        binding,
-        nadName,
-        model: iface.model as 'e1000e' | 'virtio',
-        macAddress: iface.macAddress,
-        showAdvanced: false,
-      };
-    });
-  }, [resource.spec?.template?.spec]);
+  // Network interfaces from resource, each paired with the network of the same name
+  const currentNetworkInterfaces: NetworkInterface[] = React.useMemo(
+    () => readInterfaces(resource.spec?.template?.spec),
+    [resource.spec?.template?.spec]
+  );
+  const duplicateNames = duplicateInterfaceNames(currentNetworkInterfaces);
 
   // Run strategy
   const runStrategy = resource.spec?.runStrategy || 'Always';
@@ -403,15 +471,22 @@ export default function VMFormFull({
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
 
-    // Parse volumes, excluding cloudinitdisk and rootdisk
-    const additionalVolumes = volumes.filter(
-      (v: KubeResourceBuilder) =>
-        v.name !== 'cloudinitdisk' && !v.name?.includes('root') && !v.name?.includes('boot')
+    // Parse volumes, excluding the ones shown in the boot and cloud-init sections. Editing a VM
+    // there is no boot section: every disk is listed, the OS disk too (only cloud-init has its
+    // own section)
+    const dvtsForBoot = resource.spec?.dataVolumeTemplates || [];
+    const additionalVolumes = volumes.filter((v: KubeResourceBuilder) =>
+      editMode ? !isCloudInitVolume(v) : !isBootOrCloudInitVolume(v, dvtsForBoot)
     );
 
     return additionalVolumes.map((vol: KubeResourceBuilder) => {
       const diskDevice = disks.find((d: KubeResourceBuilder) => d.name === vol.name);
-      const bus = diskDevice?.disk?.bus || 'virtio';
+      // KubeVirt's default bus: sata for a CD-ROM, scsi for a LUN, virtio for a disk
+      const bus =
+        diskDevice?.disk?.bus ||
+        diskDevice?.lun?.bus ||
+        diskDevice?.cdrom?.bus ||
+        (diskDevice?.cdrom ? 'sata' : diskDevice?.lun ? 'scsi' : 'virtio');
 
       // Determine source type from volume structure
       let sourceType: AdditionalDisk['sourceType'] = 'empty';
@@ -422,6 +497,9 @@ export default function VMFormFull({
       let dvtSize: string | undefined;
       let dvtStorageClass: string | undefined;
       let dvtAccessMode: AdditionalDisk['accessMode'];
+      let dvtVolumeMode: AdditionalDisk['volumeMode'];
+      let dvtPreallocation: boolean | undefined;
+      let unknownSource = false;
 
       if (vol.configMap) {
         sourceType = 'configMap';
@@ -439,27 +517,45 @@ export default function VMFormFull({
         sourceType = 'persistentVolumeClaim';
         sourceDetail = vol.persistentVolumeClaim.claimName;
       } else if (vol.dataVolume) {
-        sourceType = 'dataVolume';
-        sourceDetail = vol.dataVolume.name;
         // Look up DVT to get import details for rehydration
         const dvt = (resource.spec?.dataVolumeTemplates || []).find(
           (d: KubeResourceBuilder) => d.metadata?.name === vol.dataVolume.name
         );
-        if (dvt?.spec?.source) {
-          // This is an imported DataVolume, not a boot source (which uses sourceRef)
-          if (dvt.spec.source.http) {
-            dataVolumeSourceType = 'http';
-            dataVolumeUrl = dvt.spec.source.http.url;
-          } else if (dvt.spec.source.registry) {
-            dataVolumeSourceType = 'registry';
-            dataVolumeUrl = dvt.spec.source.registry.url;
-          } else if (dvt.spec.source.blank) {
-            dataVolumeSourceType = 'blank';
-          }
+        // No DataVolumeTemplate: the volume uses an existing DataVolume by name
+        sourceType = dvt ? 'dataVolume' : 'dataVolumeExisting';
+        sourceDetail = vol.dataVolume.name;
+        const src = dvt?.spec?.source;
+        if (src?.pvc) {
+          // Read clone and snapshot sources back as the form wrote them
+          sourceType = 'clone';
+          sourceDetail = src.pvc.name;
+          sourceNamespace = src.pvc.namespace;
+        } else if (src?.snapshot) {
+          sourceType = 'snapshot';
+          sourceDetail = src.snapshot.name;
+          sourceNamespace = src.snapshot.namespace;
+        } else if (src?.http) {
+          dataVolumeSourceType = 'http';
+          dataVolumeUrl = src.http.url;
+        } else if (src?.registry) {
+          dataVolumeSourceType = 'registry';
+          dataVolumeUrl = src.registry.url;
+        } else if (src?.blank) {
+          dataVolumeSourceType = 'blank';
+        } else if (src?.upload) {
+          dataVolumeSourceType = 'upload';
+        } else if (dvt) {
+          unknownSource = true;
+        }
+        if (dvt) {
           // Get storage details from DVT
-          dvtSize = dvt.spec.storage?.resources?.requests?.storage;
-          dvtStorageClass = dvt.spec.storage?.storageClassName;
-          dvtAccessMode = dvt.spec.storage?.accessModes?.[0];
+          // Older DataVolumes use spec.pvc instead of spec.storage
+          const dvtStorage = dvt.spec?.storage || dvt.spec?.pvc;
+          dvtSize = dvtStorage?.resources?.requests?.storage;
+          dvtStorageClass = dvtStorage?.storageClassName;
+          dvtAccessMode = dvtStorage?.accessModes?.[0];
+          dvtVolumeMode = dvtStorage?.volumeMode;
+          dvtPreallocation = dvt.spec?.preallocation;
         }
       } else if (vol.ephemeral) {
         sourceType = 'ephemeral';
@@ -474,8 +570,8 @@ export default function VMFormFull({
         sourceType = 'empty';
       }
 
-      // Determine volumeMode - if serial exists, it's Block mode, otherwise Filesystem
-      const volumeMode = diskDevice?.serial ? 'Block' : 'Filesystem';
+      // volumeMode: from the DataVolumeTemplate, else guessed (a serial means Block)
+      const volumeMode = dvtVolumeMode || (diskDevice?.serial ? 'Block' : 'Filesystem');
       const serial = diskDevice?.serial;
 
       return {
@@ -486,14 +582,20 @@ export default function VMFormFull({
         bus,
         volumeMode,
         serial,
+        bootOrder: diskDevice?.bootOrder,
         accessMode: dvtAccessMode || ('ReadWriteOnce' as const),
         size: dvtSize || vol.emptyDisk?.capacity || '10Gi',
         storageClass: dvtStorageClass,
+        preallocation: dvtPreallocation,
         dataVolumeSourceType,
         dataVolumeUrl,
+        deviceKind: diskDevice?.lun ? 'lun' : diskDevice?.cdrom ? 'cdrom' : 'disk',
+        dataVolumeName: vol.dataVolume?.name,
+        unknownSource,
       };
     });
-  }, [resource.spec?.template?.spec]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resource.spec?.template?.spec, resource.spec?.dataVolumeTemplates]);
 
   // Parse scheduling configuration - use local state for UI
   const [currentNodeSelectors, setCurrentNodeSelectors] = React.useState<NodeSelectorEntry[]>([]);
@@ -647,13 +749,12 @@ export default function VMFormFull({
   const architecture =
     (resource.spec?.template?.spec?.architecture as VMArchitecture | undefined) ||
     DEFAULT_VM_ARCHITECTURE;
-  const firmwareType = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi
-    ? 'uefi'
-    : 'bios';
+  const firmwareType = readFirmwareType(resource.spec?.template?.spec?.domain?.firmware);
   const cpuModel = resource.spec?.template?.spec?.domain?.cpu?.model || '';
   const enableNestedVirtualization =
     resource.spec?.template?.spec?.domain?.cpu?.features?.some(
-      (f: KubeResourceBuilder) => f.name === 'vmx' || f.name === 'svm'
+      (f: KubeResourceBuilder) =>
+        (f.name === 'vmx' || f.name === 'svm') && f.policy !== 'disable' && f.policy !== 'forbid'
     ) || false;
   const machineType = resource.spec?.template?.spec?.domain?.machine?.type || '';
   const machineTypeOptions = MACHINE_TYPE_OPTIONS[architecture];
@@ -661,7 +762,7 @@ export default function VMFormFull({
   const enableTPM = !!resource.spec?.template?.spec?.domain?.devices?.tpm;
   const enableEfiPersistent =
     !!resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi?.persistent;
-  const isUefi = firmwareType === 'uefi';
+  const isUefi = firmwareType !== 'bios';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
@@ -680,7 +781,9 @@ export default function VMFormFull({
   const enableDownwardMetrics = !!devices?.downwardMetrics;
 
   // Security
-  const enableSmm = !!resource.spec?.template?.spec?.domain?.features?.smm?.enabled;
+  // smm: {} means on (enabled defaults to true)
+  const smmFeature = resource.spec?.template?.spec?.domain?.features?.smm;
+  const enableSmm = !!smmFeature && smmFeature.enabled !== false;
 
   // Auto-attach (all default to true when absent)
   const autoGraphics = devices?.autoattachGraphicsDevice !== false;
@@ -693,32 +796,71 @@ export default function VMFormFull({
   // Scheduling
   const priorityClassName = resource.spec?.template?.spec?.priorityClassName || '';
 
-  // User Data configuration
-  const userDataMode = resource.spec?.template?.spec?.volumes?.some(
-    (v: KubeResourceBuilder) => v.cloudInitConfigDrive
-  )
-    ? 'ignition'
-    : 'cloudInit';
-  const cloudInitVolume = resource.spec?.template?.spec?.volumes?.find(
-    (v: KubeResourceBuilder) => v.cloudInitNoCloud
+  // User Data configuration: the VM's cloud-init NoCloud or ConfigDrive volume (whatever its
+  // name). A ConfigDrive is Ignition only when it carries an Ignition config.
+  const userDataVolume = findUserDataVolume(resource.spec?.template?.spec?.volumes);
+  // The mode is read from the data once, when the form opens, and then only changed by the Mode
+  // radio: guessing it from the data on every change would flip the editor while the user edits
+  // (e.g. clearing the Ignition text, or moving cloud-init user data to a Secret).
+  const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
+    userDataVolume?.mode ?? 'cloudInit'
   );
-  const ignitionVolume = resource.spec?.template?.spec?.volumes?.find(
-    (v: KubeResourceBuilder) => v.cloudInitConfigDrive
-  );
+  // Read it again when the user-data volume is replaced from outside the form (the dialog
+  // reopened after a save, a template loaded by the wizard, the YAML editor), but not after the
+  // form's own edits, whose volume objects are remembered here
+  const ownUserDataVolumes = React.useRef(new WeakSet<object>());
+  const [modeReadFor, setModeReadFor] = useState<object | undefined>(userDataVolume?.volume);
+  /** Volumes with the user-data volume replaced by the form (remembered as the form's own). */
+  const ownUserData = (volumes: KubeResourceBuilder[]) => {
+    const found = findUserDataVolume(volumes);
+    if (found) ownUserDataVolumes.current.add(found.volume);
+    return volumes;
+  };
+  /**
+   * Template spec changes for new user-data volumes: the volumes, and a disk for the user-data
+   * volume when it has none (a volume without a disk is never attached to the guest).
+   */
+  const withUserDataVolumes = (volumes: KubeResourceBuilder[]) => {
+    const own = ownUserData(volumes);
+    const found = findUserDataVolume(own);
+    const domain = resource.spec?.template?.spec?.domain;
+    const disks: KubeResourceBuilder[] = domain?.devices?.disks || [];
+    if (!found || disks.some(d => d.name === found.volume.name)) return { volumes: own };
+    return {
+      volumes: own,
+      domain: {
+        ...domain,
+        devices: {
+          ...domain?.devices,
+          disks: [...disks, { name: found.volume.name, disk: { bus: 'virtio' } }],
+        },
+      },
+    };
+  };
+  // Ignition is only ever on a ConfigDrive
+  const userDataMode =
+    userDataVolume?.key === 'cloudInitNoCloud' ? 'cloudInit' : chosenUserDataMode;
+  const cloudInitSource =
+    userDataVolume && userDataMode === 'cloudInit'
+      ? userDataVolume.volume[userDataVolume.key]
+      : undefined;
+  const ignitionSource =
+    userDataVolume && userDataMode === 'ignition'
+      ? userDataVolume.volume.cloudInitConfigDrive
+      : undefined;
 
   // Parse Cloud-Init data
-  const cloudInitUserData = cloudInitVolume?.cloudInitNoCloud?.userData || '';
-  const cloudInitUserDataBase64 = cloudInitVolume?.cloudInitNoCloud?.userDataBase64 || '';
-  const cloudInitNetworkData = cloudInitVolume?.cloudInitNoCloud?.networkData || '';
-  const cloudInitNetworkDataBase64 = cloudInitVolume?.cloudInitNoCloud?.networkDataBase64 || '';
-  const cloudInitUserDataSecret = cloudInitVolume?.cloudInitNoCloud?.secretRef?.name || '';
-  const cloudInitNetworkDataSecret =
-    cloudInitVolume?.cloudInitNoCloud?.networkDataSecretRef?.name || '';
+  const cloudInitUserData = cloudInitSource?.userData || '';
+  const cloudInitUserDataBase64 = cloudInitSource?.userDataBase64 || '';
+  const cloudInitNetworkData = cloudInitSource?.networkData || '';
+  const cloudInitNetworkDataBase64 = cloudInitSource?.networkDataBase64 || '';
+  const cloudInitUserDataSecret = cloudInitSource?.secretRef?.name || '';
+  const cloudInitNetworkDataSecret = cloudInitSource?.networkDataSecretRef?.name || '';
 
   // Parse Ignition data
-  const ignitionData = ignitionVolume?.cloudInitConfigDrive?.userData || '';
-  const ignitionDataBase64 = ignitionVolume?.cloudInitConfigDrive?.userDataBase64 || '';
-  const ignitionDataSecret = ignitionVolume?.cloudInitConfigDrive?.secretRef?.name || '';
+  const ignitionData = ignitionSource?.userData || '';
+  const ignitionDataBase64 = ignitionSource?.userDataBase64 || '';
+  const ignitionDataSecret = ignitionSource?.secretRef?.name || '';
 
   // Local state for UI interactions (disk form, user data types, etc.)
   const [cloudInitUserDataType, setCloudInitUserDataType] = useState<
@@ -730,6 +872,23 @@ export default function VMFormFull({
   const [ignitionDataType, setIgnitionDataType] = useState<'inline' | 'base64' | 'secret'>(
     ignitionDataSecret ? 'secret' : ignitionDataBase64 ? 'base64' : 'inline'
   );
+  /** Set the inline/base64/Secret choices from a user-data source (when another one is shown). */
+  function resetDataTypes(source: KubeResourceBuilder | undefined) {
+    const userType = source?.secretRef ? 'secret' : source?.userDataBase64 ? 'base64' : 'inline';
+    setCloudInitUserDataType(userType);
+    setIgnitionDataType(userType);
+    setCloudInitNetworkDataType(
+      source?.networkDataSecretRef ? 'secret' : source?.networkDataBase64 ? 'base64' : 'inline'
+    );
+  }
+  // A user-data volume replaced from outside the form: read its mode and data types again
+  if (userDataVolume?.volume !== modeReadFor) {
+    setModeReadFor(userDataVolume?.volume);
+    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
+      setChosenUserDataMode(userDataVolume.mode);
+      resetDataTypes(userDataVolume.volume[userDataVolume.key]);
+    }
+  }
   const [showDiskForm, setShowDiskForm] = useState(false);
   const [diskEditIndex, setDiskEditIndex] = useState<number | null>(null);
   const [diskFormData, setDiskFormData] = useState<AdditionalDisk>({
@@ -750,9 +909,22 @@ export default function VMFormFull({
   const [secrets, setSecrets] = useState<string[]>([]);
   const [serviceAccounts, setServiceAccounts] = useState<string[]>([]);
   const [pvcs, setPvcs] = useState<string[]>([]);
+  // Size of each PVC in the namespace (capacity, else requested): an existing disk's real size
+  const [pvcSizes, setPvcSizes] = useState<Record<string, string>>({});
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [volumeSnapshots, setVolumeSnapshots] = useState<string[]>([]);
   const [dataVolumes, setDataVolumes] = useState<string[]>([]);
+  // The DataVolumes the VM used when the form opened (fallback when they cannot be listed)
+  const initialDvNames = React.useRef<Set<string>>(
+    new Set(
+      (resource.spec?.template?.spec?.volumes || [])
+        .map((v: KubeResourceBuilder) => v.dataVolume?.name)
+        .filter(Boolean)
+    )
+  );
+  // Whether the namespace's DataVolumes and PVCs were listed (null until both answered)
+  const [dvListed, setDvListed] = useState<boolean | null>(null);
+  const [pvcListed, setPvcListed] = useState<boolean | null>(null);
   const [nodeLabels, setNodeLabels] = useState<string[]>([]); // Available node label keys
   const [cpuModelsByArchitecture, setCpuModelsByArchitecture] = useState<
     Record<VMArchitecture, string[]>
@@ -825,6 +997,12 @@ export default function VMFormFull({
   React.useEffect(() => {
     if (!namespace) return;
     let cancelled = false;
+    // Another namespace: forget the previous namespace's DataVolumes and PVCs until listed again
+    setDataVolumes([]);
+    setPvcs([]);
+    setPvcSizes({});
+    setDvListed(null);
+    setPvcListed(null);
 
     // Fetch ConfigMaps
     ApiProxy.request(`/api/v1/namespaces/${namespace}/configmaps`)
@@ -884,10 +1062,20 @@ export default function VMFormFull({
           const pvcList =
             response?.items?.map((pvc: { metadata: { name: string } }) => pvc.metadata.name) || [];
           setPvcs(pvcList);
+          const sizes: Record<string, string> = {};
+          for (const pvc of (response?.items || []) as KubeResourceBuilder[]) {
+            const size =
+              pvc.status?.capacity?.storage || pvc.spec?.resources?.requests?.storage || '';
+            if (size) sizes[pvc.metadata.name] = size;
+          }
+          setPvcSizes(sizes);
+          setPvcListed(true);
         }
       )
       .catch(err => {
-        if (!cancelled) console.error('Failed to fetch pvcs:', err);
+        if (cancelled) return;
+        console.error('Failed to fetch pvcs:', err);
+        setPvcListed(false);
       });
 
     // Fetch VolumeSnapshots
@@ -916,10 +1104,13 @@ export default function VMFormFull({
           const dvList =
             response?.items?.map((dv: { metadata: { name: string } }) => dv.metadata.name) || [];
           setDataVolumes(dvList);
+          setDvListed(true);
         }
       )
       .catch(err => {
-        if (!cancelled) console.error('Failed to fetch datavolumes:', err);
+        if (cancelled) return;
+        console.error('Failed to fetch datavolumes:', err);
+        setDvListed(false);
       });
 
     return () => {
@@ -1095,9 +1286,20 @@ export default function VMFormFull({
   };
 
   // Handler functions
+  // The VM name the data disks' DataVolumes are named after (the last non-empty name)
+  const dataVolumeNameBase = React.useRef<string>(resource.metadata?.name || '');
   const handleNameChange = (value: string) => {
-    // Just update the name; the boot volume useEffect below keeps
-    // dataVolumeTemplates, volumes, and disks in sync automatically.
+    // The boot volume useEffect below keeps the boot DVT, volume and disk in sync. While
+    // creating, the other DVTs named after the VM (e.g. of a "Launch more like this" copy) are
+    // renamed too, so two copies of one VM do not share data disks.
+    if (!editMode && value) {
+      const spec = withVmDataVolumeNames(resource.spec, dataVolumeNameBase.current, value);
+      dataVolumeNameBase.current = value;
+      if (spec !== resource.spec) {
+        onChange({ ...resource, metadata: { ...resource.metadata, name: value }, spec });
+        return;
+      }
+    }
     updateMetadata({ name: value });
   };
 
@@ -1163,9 +1365,11 @@ export default function VMFormFull({
       },
     };
 
-    // Only set dataVolumeTemplates here; the useEffect below ensures
-    // matching volume/disk entries stay in sync automatically.
-    updateSpec({ dataVolumeTemplates: [dataVolumeTemplate] });
+    // Replace only the boot DVT: the DVTs of disks already added stay. The useEffect above keeps
+    // the matching volume/disk entries in sync.
+    updateSpec({
+      dataVolumeTemplates: withBootDvt(resource.spec?.dataVolumeTemplates, dataVolumeTemplate),
+    });
   };
 
   const handleBootDvtUpdate = (sourceSpec: KubeResourceBuilder, size?: string) => {
@@ -1214,16 +1418,8 @@ export default function VMFormFull({
   };
 
   const clearBootSource = () => {
-    const dvts = (resource.spec?.dataVolumeTemplates || []).filter(
-      (d: KubeResourceBuilder) => !d.metadata?.name?.endsWith('-boot-volume')
-    );
-    onChange({
-      ...resource,
-      spec: {
-        ...resource.spec,
-        dataVolumeTemplates: dvts.length > 0 ? dvts : undefined,
-      },
-    });
+    // Also removes the boot volume and disk, which would otherwise wait for a DataVolume forever
+    onChange({ ...resource, spec: withoutBootSource(resource.spec) });
   };
 
   // Resource Mode handlers
@@ -1299,8 +1495,9 @@ export default function VMFormFull({
   const handleCustomCpuChange = (value: string) => {
     const cores = parseInt(value);
     if (!isNaN(cores) && cores > 0) {
+      // One socket, one thread; keep model, features, dedicatedCpuPlacement, numa, ...
       updateDomain({
-        cpu: { cores },
+        cpu: withSimpleVcpus(resource.spec?.template?.spec?.domain?.cpu, cores),
       });
     }
   };
@@ -1323,54 +1520,23 @@ export default function VMFormFull({
 
     if (!isNaN(coresNum) && !isNaN(socketsNum) && !isNaN(threadsNum)) {
       updateDomain({
-        cpu: {
+        cpu: withCpuTopology(resource.spec?.template?.spec?.domain?.cpu, {
           cores: coresNum,
           sockets: socketsNum,
           threads: threadsNum,
-        },
+        }),
       });
     }
   };
 
   // Network Interface handlers
   const handleNetworkInterfacesChange = (newInterfaces: NetworkInterface[]) => {
-    // Build interfaces and networks arrays
-    const interfaces = newInterfaces.map(iface => {
-      const interfaceObj: KubeResourceBuilder = {
-        name: iface.name,
-        model: iface.model || 'virtio',
-      };
-
-      if (iface.binding === 'passt') {
-        interfaceObj.passtBinding = {};
-      } else if (iface.binding === 'bridge') {
-        interfaceObj.bridge = {};
-      } else {
-        interfaceObj.masquerade = {};
-      }
-
-      if (iface.macAddress) {
-        interfaceObj.macAddress = iface.macAddress;
-      }
-
-      return interfaceObj;
-    });
-
-    const networks = newInterfaces.map(iface => {
-      if (iface.type === 'pod') {
-        return {
-          name: iface.name,
-          pod: {},
-        };
-      } else {
-        return {
-          name: iface.name,
-          multus: {
-            networkName: iface.nadName,
-          },
-        };
-      }
-    });
+    // Edit the VM's own interface/network objects: only what the user changed is replaced, so
+    // binding plugins, SR-IOV, PCI address, boot order, ports, ... are kept
+    const { interfaces, networks } = buildInterfacesAndNetworks(
+      newInterfaces,
+      resource.spec?.template?.spec
+    );
 
     // Update both interfaces and networks in a single onChange call
     onChange({
@@ -1396,10 +1562,16 @@ export default function VMFormFull({
   };
 
   const addNetworkInterface = () => {
-    const newName = `net-${currentNetworkInterfaces.length}`;
+    const newName = nextInterfaceName(currentNetworkInterfaces);
     const newInterfaces = [
       ...currentNetworkInterfaces,
-      { name: newName, type: 'nad' as const, binding: 'bridge' as const, model: 'virtio' as const },
+      {
+        name: newName,
+        type: 'nad' as const,
+        binding: 'bridge' as const,
+        bindingLabel: 'bridge',
+        model: 'virtio',
+      },
     ];
     handleNetworkInterfacesChange(newInterfaces);
   };
@@ -1510,17 +1682,51 @@ export default function VMFormFull({
       // Ephemeral uses the current namespace's PVCs (already fetched in main useEffect)
     }
 
-    // Initialize dataVolumeSourceType to 'http' if not set
-    if (diskFormData.sourceType === 'dataVolume' && !diskFormData.dataVolumeSourceType) {
+    // Initialize dataVolumeSourceType to 'http' for a new import (an existing disk keeps its source)
+    if (
+      (diskEditIndex === null ||
+        currentAdditionalDisks[diskEditIndex]?.sourceType !== 'dataVolume') &&
+      diskFormData.sourceType === 'dataVolume' &&
+      !diskFormData.dataVolumeSourceType
+    ) {
       setDiskFormData(prev => ({ ...prev, dataVolumeSourceType: 'http' }));
     }
   }, [showDiskForm, diskFormData.sourceType, diskFormData.sourceNamespace, namespace]);
 
+  /**
+   * Whether a disk name is in use: as a volume name, or as the DataVolume name a new template
+   * for it would get ("<vm>-<name>"; a renamed disk keeps its old DataVolume name), in the VM or
+   * in the namespace. The disk being edited (`ownVolume`) does not count.
+   */
+  const diskNameTaken = (
+    diskName: string,
+    ownVolume?: KubeResourceBuilder,
+    checkNamespace = true
+  ) => {
+    const vols: KubeResourceBuilder[] = resource.spec?.template?.spec?.volumes || [];
+    const vmN = resource.metadata?.name || '';
+    const dvName = vmN ? `${vmN}-${diskName}` : diskName;
+    const ownDv = ownVolume?.dataVolume?.name;
+    return (
+      vols.some(v => v !== ownVolume && v.name === diskName) ||
+      (dvName !== ownDv &&
+        (vols.some(v => v.dataVolume?.name === dvName) ||
+          (resource.spec?.dataVolumeTemplates || []).some(
+            (d: KubeResourceBuilder) => d.metadata?.name === dvName
+          ) ||
+          // A DataVolume or PVC left in the namespace (e.g. by a removed disk): a template with
+          // its name would attach the old data instead of creating a new disk
+          (checkNamespace && (dataVolumes.includes(dvName) || pvcs.includes(dvName)))))
+    );
+  };
+
   const startAddDisk = () => {
-    const diskNumber =
+    // First unused disk-<n> (a removed or renamed disk can leave a gap)
+    let diskNumber =
       currentAdditionalDisks.filter(
         d => !['configMap', 'secret', 'serviceAccount'].includes(d.sourceType)
       ).length + 1;
+    while (diskNameTaken(`disk-${diskNumber}`)) diskNumber++;
     setDiskFormData({
       name: `disk-${diskNumber}`,
       sourceType: 'empty',
@@ -1536,6 +1742,35 @@ export default function VMFormFull({
     setShowDiskForm(true);
   };
 
+  // Editing a VM: a disk whose DataVolume (or PVC) already exists in the cluster cannot be
+  // re-sourced or resized through its template, which KubeVirt only uses to create it.
+  const diskHasExistingDataVolume = (disk: AdditionalDisk) => {
+    if (!editMode || !disk.dataVolumeName || disk.sourceType === 'dataVolumeExisting') {
+      return false;
+    }
+    // Lists unavailable: assume the DataVolumes of the VM as the form first loaded it exist
+    if (!dvListed || !pvcListed) return initialDvNames.current.has(disk.dataVolumeName);
+    return dataVolumes.includes(disk.dataVolumeName) || pvcs.includes(disk.dataVolumeName);
+  };
+  const editedDisk = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex] : undefined;
+  // The disk the VM boots from: listed when editing, its source cannot be changed
+  const osDisk = editMode ? osDiskName(resource.spec?.template?.spec) : undefined;
+  const editedIsOsDisk = !!editedDisk && editedDisk.name === osDisk;
+  const lockDiskStorage =
+    !!editedDisk &&
+    (diskHasExistingDataVolume(editedDisk) || !!editedDisk.unknownSource || editedIsOsDisk);
+  // The existing PVC behind a disk, which can be grown (editing a VM only)
+  const diskPvc = (disk: AdditionalDisk | undefined) => {
+    if (!editMode || !disk) return undefined;
+    const volume = (resource.spec?.template?.spec?.volumes || []).find(
+      (v: KubeResourceBuilder) => v.name === disk.name
+    );
+    const name = volumePvcName(volume);
+    return name && pvcs.includes(name) ? name : undefined;
+  };
+  const editedDiskPvc = diskPvc(editedDisk);
+  const [expandPvc, setExpandPvc] = useState<{ pvc: string; disk: string } | null>(null);
+
   const startEditDisk = (index: number) => {
     setDiskFormData({ ...currentAdditionalDisks[index] });
     setDiskEditIndex(index);
@@ -1547,6 +1782,34 @@ export default function VMFormFull({
       enqueueSnackbar('Disk name is required', { variant: 'error' });
       return;
     }
+    // Another volume or DataVolume with this name (KubeVirt rejects duplicates)
+    const editedName = diskEditIndex !== null ? currentAdditionalDisks[diskEditIndex]?.name : null;
+    const editedVolume = (resource.spec?.template?.spec?.volumes || []).find(
+      (v: KubeResourceBuilder) => editedName !== null && v.name === editedName
+    );
+    // A new DataVolumeTemplate ("<vm>-<name>") is built for a new disk or a changed source
+    const buildsNewDvt =
+      ['clone', 'snapshot', 'dataVolume', 'blank'].includes(diskFormData.sourceType) &&
+      (diskEditIndex === null ||
+        diskSourceChanged(currentAdditionalDisks[diskEditIndex], diskFormData));
+    if (
+      (diskFormData.name !== editedName || buildsNewDvt) &&
+      // The namespace's DataVolumes matter only when a new template is built
+      diskNameTaken(diskFormData.name, editedVolume, buildsNewDvt)
+    ) {
+      enqueueSnackbar(`A disk named "${diskFormData.name}" already exists`, { variant: 'error' });
+      return;
+    }
+    // Names like "root" or "boot" are kept for the OS disk and hidden from this list
+    // (creating a VM only: editing one, every disk is listed)
+    if (
+      !editMode &&
+      diskFormData.name !== editedName &&
+      isBootOrCloudInitVolume({ name: diskFormData.name })
+    ) {
+      enqueueSnackbar(`"${diskFormData.name}" is reserved for the OS disk`, { variant: 'error' });
+      return;
+    }
 
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
@@ -1556,33 +1819,95 @@ export default function VMFormFull({
     const needsDVT = ['clone', 'snapshot', 'dataVolume', 'blank'].includes(diskFormData.sourceType);
 
     if (diskEditIndex !== null) {
-      // Edit existing disk - TODO: handle DVT updates
+      // Edit existing disk: change only what was edited in the VM's own objects, in place
       const oldDisk = currentAdditionalDisks[diskEditIndex];
-
-      const newVolumes = volumes.map((v: KubeResourceBuilder) => {
-        if (v.name !== oldDisk.name) return v;
-        return buildVolumeFromDiskFormData(diskFormData);
-      });
-
-      const { type: deviceType, device: newDiskDevice } =
-        buildDiskDeviceFromDiskFormData(diskFormData);
-      const existingFilesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
-
-      // Remove old entry from both disks and filesystems, add new to correct list
-      const newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== oldDisk.name);
-      const newFilesystems = existingFilesystems.filter(
-        (f: KubeResourceBuilder) => f.name !== oldDisk.name
+      const oldVolume = volumes.find((v: KubeResourceBuilder) => v.name === oldDisk.name);
+      const oldDevice = disks.find((d: KubeResourceBuilder) => d.name === oldDisk.name);
+      // Same source: keep the volume and its DataVolumeTemplate, and apply only the size and
+      // storage changes to them. A new source rebuilds both.
+      const keepVolume = !!oldVolume && !diskSourceChanged(oldDisk, diskFormData);
+      let newVolume: KubeResourceBuilder = keepVolume
+        ? { ...oldVolume, name: diskFormData.name }
+        : buildVolumeFromDiskFormData(diskFormData);
+      if (keepVolume && newVolume.emptyDisk && diskFormData.size) {
+        newVolume = {
+          ...newVolume,
+          emptyDisk: { ...newVolume.emptyDisk, capacity: diskFormData.size },
+        };
+      }
+      const newVolumes = volumes.map((v: KubeResourceBuilder) =>
+        v.name === oldDisk.name ? newVolume : v
       );
-      if (deviceType === 'filesystem') {
-        newFilesystems.push(newDiskDevice);
+      let newDataVolumeTemplates = dataVolumeTemplates;
+      const keptDvName = keepVolume ? oldVolume?.dataVolume?.name : undefined;
+      if (
+        keptDvName &&
+        !diskHasExistingDataVolume(oldDisk) &&
+        diskStorageChanged(oldDisk, diskFormData)
+      ) {
+        // A DataVolume not created yet: its template takes the changed size and storage settings
+        newDataVolumeTemplates = dataVolumeTemplates.map((d: KubeResourceBuilder) =>
+          d.metadata?.name === keptDvName ? withDvtStorage(d, oldDisk, diskFormData) : d
+        );
+      }
+      if (oldVolume && !keepVolume) {
+        newDataVolumeTemplates = dvtsAfterRemovingVolume(oldVolume, volumes, dataVolumeTemplates);
+        if (needsDVT) {
+          newDataVolumeTemplates = [
+            ...newDataVolumeTemplates,
+            buildDataVolumeTemplate(diskFormData),
+          ];
+        }
+      }
+
+      const existingFilesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
+      let newDisks = disks;
+      let newFilesystems = existingFilesystems;
+      if (diskFormData.sourceType === 'containerPath') {
+        const { device } = buildDiskDeviceFromDiskFormData(diskFormData);
+        newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== oldDisk.name);
+        newFilesystems = [
+          ...existingFilesystems.filter((f: KubeResourceBuilder) => f.name !== oldDisk.name),
+          device,
+        ];
       } else {
-        newDisks.push(newDiskDevice);
+        // The serial changes only when the user edits it (not with the storage volume mode)
+        const serialChanged = (diskFormData.serial || '') !== (oldDisk.serial || '');
+        const device = updateDiskDevice(oldDevice, {
+          name: diskFormData.name,
+          // Only a changed bus is written: an unset bus keeps KubeVirt's default for the kind
+          bus: diskFormData.bus !== oldDisk.bus ? diskFormData.bus : undefined,
+          serial: serialChanged ? diskFormData.serial || null : undefined,
+          bootOrder:
+            diskFormData.bootOrder !== oldDisk.bootOrder
+              ? diskFormData.bootOrder ?? null
+              : undefined,
+        });
+        const oldFilesystem = existingFilesystems.find(
+          (fs: KubeResourceBuilder) => fs.name === oldDisk.name
+        );
+        if (!oldDevice && oldFilesystem && keepVolume) {
+          // Shared with the guest as a filesystem (virtiofs): it stays one, renamed if needed
+          newFilesystems = existingFilesystems.map((fs: KubeResourceBuilder) =>
+            fs === oldFilesystem ? { ...fs, name: diskFormData.name } : fs
+          );
+        } else {
+          // Keep the disk's position: without bootOrder, disk order decides the boot order
+          newDisks = oldDevice
+            ? disks.map((d: KubeResourceBuilder) => (d === oldDevice ? device : d))
+            : [...disks, device];
+          newFilesystems = existingFilesystems.filter(
+            (fs: KubeResourceBuilder) => fs.name !== oldDisk.name
+          );
+        }
       }
 
       onChange({
         ...resource,
         spec: {
           ...resource.spec,
+          dataVolumeTemplates:
+            newDataVolumeTemplates.length > 0 ? newDataVolumeTemplates : undefined,
           template: {
             ...resource.spec?.template,
             spec: {
@@ -1799,10 +2124,12 @@ export default function VMFormFull({
   };
 
   const addSpecialVolume = () => {
-    const volumeNumber =
+    let volumeNumber =
       currentAdditionalDisks.filter(d =>
         ['configMap', 'secret', 'serviceAccount'].includes(d.sourceType)
       ).length + 1;
+    // First unused volume-<n> (a removed volume can leave a gap)
+    while (diskNameTaken(`volume-${volumeNumber}`, undefined, false)) volumeNumber++;
     const newDiskName = `volume-${volumeNumber}`;
 
     const volumes = resource.spec?.template?.spec?.volumes || [];
@@ -1852,12 +2179,18 @@ export default function VMFormFull({
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
     const dataVolumeTemplates = resource.spec?.dataVolumeTemplates || [];
 
+    const removedVolume = volumes.find((v: KubeResourceBuilder) => v.name === diskToRemove.name);
     const newVolumes = volumes.filter((v: KubeResourceBuilder) => v.name !== diskToRemove.name);
     const newDisks = disks.filter((d: KubeResourceBuilder) => d.name !== diskToRemove.name);
-    // Also remove matching dataVolumeTemplate (for clone/snapshot/dataVolume disks)
-    const newDvts = dataVolumeTemplates.filter(
-      (d: KubeResourceBuilder) => d.metadata?.name !== diskToRemove.name
+    const filesystems = resource.spec?.template?.spec?.domain?.devices?.filesystems || [];
+    const newFilesystems = filesystems.filter(
+      (f: KubeResourceBuilder) => f.name !== diskToRemove.name
     );
+    // Also remove its dataVolumeTemplate: matched by the DataVolume the volume uses (e.g.
+    // "<vm>-<disk>"), not by the disk name, and only if no other volume uses it
+    const newDvts = removedVolume
+      ? dvtsAfterRemovingVolume(removedVolume, volumes, dataVolumeTemplates)
+      : dataVolumeTemplates;
 
     onChange({
       ...resource,
@@ -1876,6 +2209,7 @@ export default function VMFormFull({
               devices: {
                 ...resource.spec?.template?.spec?.domain?.devices,
                 disks: newDisks,
+                filesystems: newFilesystems.length > 0 ? newFilesystems : undefined,
               },
             },
           },
@@ -1923,35 +2257,20 @@ export default function VMFormFull({
       return v;
     });
 
-    // Handle disk device updates (volumeMode, serial, bus)
+    // Handle disk device updates (volumeMode, serial, bus): keep every other device field
     const newDisks = disks.map((d: KubeResourceBuilder) => {
       if (d.name !== diskToUpdate.name) return d;
-
-      // Determine the new volumeMode
       const newVolumeMode = updates.volumeMode ?? diskToUpdate.volumeMode ?? 'Filesystem';
-      const newBus = updates.bus ?? d.disk?.bus ?? 'virtio';
-
-      // Build disk device based on volumeMode
-      if (newVolumeMode === 'Filesystem') {
-        const result = {
-          name: d.name,
-          disk: {
-            bus: newBus,
-          },
-        };
-        return result;
-      } else {
-        // Block mode - include serial
-        const newSerial = updates.serial ?? d.serial ?? '';
-        const result = {
-          name: d.name,
-          disk: {
-            bus: newBus,
-          },
-          ...(newSerial && { serial: newSerial }),
-        };
-        return result;
-      }
+      return updateDiskDevice(d, {
+        name: d.name,
+        bus: updates.bus,
+        serial:
+          newVolumeMode === 'Filesystem'
+            ? null
+            : updates.serial !== undefined
+            ? updates.serial || null
+            : undefined,
+      });
     });
 
     // Update both volumes and disks in one onChange
@@ -2139,20 +2458,16 @@ export default function VMFormFull({
   };
 
   // Advanced Details handlers
-  const handleFirmwareChange = (type: 'bios' | 'uefi' | 'uefi-secure') => {
-    if (type === 'bios') {
-      updateDomain({ firmware: undefined });
-    } else {
-      updateDomain({
-        firmware: {
-          bootloader: {
-            efi: {
-              secureBoot: type === 'uefi-secure',
-            },
-          },
-        },
-      });
-    }
+  const handleFirmwareChange = (type: FirmwareType) => {
+    // Keep uuid and serial: the guest sees them as its machine identity
+    const domain = resource.spec?.template?.spec?.domain;
+    updateDomain({
+      firmware: withFirmwareType(domain?.firmware, type),
+      // KubeVirt requires SMM for Secure Boot
+      ...(type === 'uefi-secure' && {
+        features: { ...(domain?.features || {}), smm: { enabled: true } },
+      }),
+    });
   };
 
   const handleCpuModelChange = (model: string) => {
@@ -2200,18 +2515,8 @@ export default function VMFormFull({
   };
 
   const handleNestedVirtualizationChange = (enabled: boolean) => {
-    const currentCpu = resource.spec?.template?.spec?.domain?.cpu || {};
-    const features = enabled
-      ? [
-          { name: 'vmx', policy: 'require' },
-          { name: 'svm', policy: 'require' },
-        ]
-      : undefined;
     updateDomain({
-      cpu: {
-        ...currentCpu,
-        features,
-      },
+      cpu: withNestedVirtualization(resource.spec?.template?.spec?.domain?.cpu, enabled),
     });
   };
 
@@ -2240,16 +2545,8 @@ export default function VMFormFull({
   };
 
   const handleEfiPersistentChange = (enabled: boolean) => {
-    const efi = resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi || {};
     updateDomain({
-      firmware: {
-        bootloader: {
-          efi: {
-            ...efi,
-            persistent: enabled || undefined,
-          },
-        },
-      },
+      firmware: withEfiPersistent(resource.spec?.template?.spec?.domain?.firmware, enabled),
     });
   };
 
@@ -2332,47 +2629,46 @@ export default function VMFormFull({
   };
 
   const handleUserDataModeChange = (mode: 'cloudInit' | 'ignition') => {
+    setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter(
-      (v: KubeResourceBuilder) => !v.cloudInitNoCloud && !v.cloudInitConfigDrive
+    const current = findUserDataVolume(volumes);
+    // User data in a Secret cannot be converted or inspected: keep it and only change the editor
+    // (a ConfigDrive can carry either kind)
+    const currentSource = current?.volume[current.key];
+    if (currentSource?.secretRef) {
+      resetDataTypes(currentSource);
+      // Ignition needs a ConfigDrive: move the source (with its Secret) there; otherwise keep it
+      if (mode === 'ignition' && current?.key === 'cloudInitNoCloud') {
+        updateTemplateSpec({
+          volumes: ownUserData(
+            volumes.map((v: KubeResourceBuilder, i: number) =>
+              i === current.index ? { name: v.name, cloudInitConfigDrive: currentSource } : v
+            )
+          ),
+        });
+      }
+      return;
+    }
+    resetDataTypes(undefined); // the new data below is inline
+    // Keep the volume's name (its disk refers to it) and position; replace only its source
+    const volumeName = current?.volume.name || DEFAULT_USER_DATA_VOLUME;
+    const newVolume =
+      mode === 'cloudInit'
+        ? { name: volumeName, cloudInitNoCloud: { userData: '#cloud-config\n' } }
+        : {
+            name: volumeName,
+            cloudInitConfigDrive: { userData: '{"ignition": {"version": "3.3.0"}}' },
+          };
+    const newVolumes = ownUserData(
+      current
+        ? volumes.map((v: KubeResourceBuilder, i: number) => (i === current.index ? newVolume : v))
+        : [...volumes, newVolume]
     );
 
-    // Also ensure cloudinitdisk exists in devices.disks
+    // Also ensure the user-data volume has a disk
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
-    const hasCloudInitDisk = disks.some((d: KubeResourceBuilder) => d.name === 'cloudinitdisk');
-
-    const newVolumes =
-      mode === 'cloudInit'
-        ? [
-            ...otherVolumes,
-            {
-              name: 'cloudinitdisk',
-              cloudInitNoCloud: {
-                userData: '#cloud-config\n',
-              },
-            },
-          ]
-        : [
-            ...otherVolumes,
-            {
-              name: 'cloudinitdisk',
-              cloudInitConfigDrive: {
-                userData: '{"ignition": {"version": "3.3.0"}}',
-              },
-            },
-          ];
-
-    const newDisks = hasCloudInitDisk
-      ? disks
-      : [
-          ...disks,
-          {
-            name: 'cloudinitdisk',
-            disk: {
-              bus: 'virtio',
-            },
-          },
-        ];
+    const hasDisk = disks.some((d: KubeResourceBuilder) => d.name === volumeName);
+    const newDisks = hasDisk ? disks : [...disks, { name: volumeName, disk: { bus: 'virtio' } }];
 
     onChange({
       ...resource,
@@ -2396,82 +2692,37 @@ export default function VMFormFull({
     });
   };
 
+  // The handlers below edit the VM's own user-data volume (name, position and other fields kept)
   const handleCloudInitUserDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitNoCloud);
-    const existingCloudInit = volumes.find((v: KubeResourceBuilder) => v.cloudInitNoCloud);
-
-    const cloudInitConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitNoCloud: {
-        ...(existingCloudInit?.cloudInitNoCloud || {}),
-      },
-    };
-
-    if (type === 'secret') {
-      cloudInitConfig.cloudInitNoCloud.secretRef = { name: data };
-      delete cloudInitConfig.cloudInitNoCloud.userData;
-      delete cloudInitConfig.cloudInitNoCloud.userDataBase64;
-    } else if (type === 'base64') {
-      cloudInitConfig.cloudInitNoCloud.userDataBase64 = data;
-      delete cloudInitConfig.cloudInitNoCloud.userData;
-      delete cloudInitConfig.cloudInitNoCloud.secretRef;
-    } else {
-      cloudInitConfig.cloudInitNoCloud.userData = data;
-      delete cloudInitConfig.cloudInitNoCloud.userDataBase64;
-      delete cloudInitConfig.cloudInitNoCloud.secretRef;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, cloudInitConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'userData', type, data)
+        )
+      )
+    );
   };
 
   const handleCloudInitNetworkDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitNoCloud);
-    const existingCloudInit = volumes.find((v: KubeResourceBuilder) => v.cloudInitNoCloud);
-
-    const cloudInitConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitNoCloud: {
-        ...(existingCloudInit?.cloudInitNoCloud || {}),
-      },
-    };
-
-    if (type === 'secret') {
-      cloudInitConfig.cloudInitNoCloud.networkDataSecretRef = { name: data };
-      delete cloudInitConfig.cloudInitNoCloud.networkData;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataBase64;
-    } else if (type === 'base64') {
-      cloudInitConfig.cloudInitNoCloud.networkDataBase64 = data;
-      delete cloudInitConfig.cloudInitNoCloud.networkData;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataSecretRef;
-    } else {
-      cloudInitConfig.cloudInitNoCloud.networkData = data;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataBase64;
-      delete cloudInitConfig.cloudInitNoCloud.networkDataSecretRef;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, cloudInitConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(resource.spec?.template?.spec?.volumes, source =>
+          setDataField(source, 'networkData', type, data)
+        )
+      )
+    );
   };
 
   const handleIgnitionDataChange = (type: 'inline' | 'base64' | 'secret', data: string) => {
-    const volumes = resource.spec?.template?.spec?.volumes || [];
-    const otherVolumes = volumes.filter((v: KubeResourceBuilder) => !v.cloudInitConfigDrive);
-
-    const ignitionConfig: KubeResourceBuilder = {
-      name: 'cloudinitdisk',
-      cloudInitConfigDrive: {},
-    };
-
-    if (type === 'secret') {
-      ignitionConfig.cloudInitConfigDrive.secretRef = { name: data };
-    } else if (type === 'base64') {
-      ignitionConfig.cloudInitConfigDrive.userDataBase64 = data;
-    } else {
-      ignitionConfig.cloudInitConfigDrive.userData = data;
-    }
-
-    updateTemplateSpec({ volumes: [...otherVolumes, ignitionConfig] });
+    updateTemplateSpec(
+      withUserDataVolumes(
+        withUserData(
+          resource.spec?.template?.spec?.volumes,
+          source => setDataField(source, 'userData', type, data),
+          'cloudInitConfigDrive'
+        )
+      )
+    );
   };
 
   return (
@@ -3234,6 +3485,14 @@ export default function VMFormFull({
                     value={iface.name}
                     onChange={e => updateNetworkInterface(index, { name: e.target.value })}
                     size="small"
+                    error={!iface.name || duplicateNames.has(iface.name)}
+                    helperText={
+                      !iface.name
+                        ? 'Name is required'
+                        : duplicateNames.has(iface.name)
+                        ? 'Name already used'
+                        : undefined
+                    }
                   />
                 </Grid>
                 <Grid item xs={3}>
@@ -3253,6 +3512,7 @@ export default function VMFormFull({
                           type: newType,
                           nadName: undefined,
                           binding: newType === 'pod' ? 'masquerade' : 'bridge',
+                          bindingLabel: newType === 'pod' ? 'masquerade' : 'bridge',
                           model: newType === 'nad' ? 'virtio' : undefined,
                         });
                       }}
@@ -3275,12 +3535,20 @@ export default function VMFormFull({
                   <FormControl fullWidth size="small">
                     <Select
                       value={iface.binding || 'masquerade'}
-                      onChange={e =>
+                      onChange={e => {
+                        const binding = e.target.value as NetworkInterface['binding'];
+                        // 'other' is the VM's own binding (e.g. a binding plugin): keep it as is
                         updateNetworkInterface(index, {
-                          binding: e.target.value as NetworkInterface['binding'],
-                        })
-                      }
+                          binding,
+                          bindingLabel: binding === 'other' ? iface.bindingLabel : binding,
+                        });
+                      }}
                     >
+                      {iface.binding === 'other' && (
+                        <MenuItem key="other" value="other">
+                          {iface.bindingLabel}
+                        </MenuItem>
+                      )}
                       {iface.type === 'pod'
                         ? [
                             <MenuItem key="masquerade" value="masquerade">
@@ -3388,7 +3656,9 @@ export default function VMFormFull({
               {/* CloudInit Disk (readonly) */}
               <TableRow>
                 <TableCell>
-                  <Typography variant="body2">cloudinitdisk</Typography>
+                  <Typography variant="body2">
+                    {userDataVolume?.volume.name || DEFAULT_USER_DATA_VOLUME}
+                  </Typography>
                 </TableCell>
                 <TableCell>
                   <Typography variant="body2" color="text.secondary">
@@ -3419,7 +3689,7 @@ export default function VMFormFull({
               </TableRow>
 
               {/* Root Disk (bootable) — shown when any boot DVT exists */}
-              {bootDvt && (
+              {bootDvt && !editMode && (
                 <TableRow>
                   <TableCell>
                     <Typography variant="body2">rootdisk (bootable)</Typography>
@@ -3470,21 +3740,39 @@ export default function VMFormFull({
               )}
 
               {/* Additional Disks (exclude special volumes) */}
+              {/* index = position in currentAdditionalDisks (the special volumes are skipped
+                  here, so the row number is not the index) */}
               {currentAdditionalDisks
-                .filter(d => !['configMap', 'secret', 'serviceAccount'].includes(d.sourceType))
-                .map((disk, index) => (
-                  <TableRow key={index}>
+                .map((disk, index) => ({ disk, index }))
+                .filter(
+                  ({ disk }) => !['configMap', 'secret', 'serviceAccount'].includes(disk.sourceType)
+                )
+                .map(({ disk, index }) => (
+                  <TableRow key={disk.name}>
                     <TableCell>
-                      <Typography variant="body2">{disk.name}</Typography>
+                      <Typography variant="body2" component="span">
+                        {disk.name}
+                      </Typography>
+                      {disk.name === osDisk && (
+                        <Chip label="OS disk" size="small" color="primary" sx={{ ml: 1 }} />
+                      )}
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">{getSourceTypeLabel(disk.sourceType)}</Typography>
                     </TableCell>
                     <TableCell>
-                      <Typography variant="body2">{disk.size || '-'}</Typography>
+                      <Typography variant="body2">
+                        {(diskPvc(disk) && pvcSizes[diskPvc(disk) as string]) || disk.size || '-'}
+                      </Typography>
                     </TableCell>
                     <TableCell>
-                      <Typography variant="body2">Disk</Typography>
+                      <Typography variant="body2">
+                        {disk.deviceKind === 'lun'
+                          ? 'LUN'
+                          : disk.deviceKind === 'cdrom'
+                          ? 'CD-ROM'
+                          : 'Disk'}
+                      </Typography>
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">{disk.bus}</Typography>
@@ -3496,9 +3784,37 @@ export default function VMFormFull({
                       <IconButton size="small" onClick={() => startEditDisk(index)}>
                         <Icon icon="mdi:pencil" />
                       </IconButton>
-                      <IconButton size="small" onClick={() => removeDisk(index)}>
-                        <Icon icon="mdi:delete" />
-                      </IconButton>
+                      {diskPvc(disk) && (
+                        <Tooltip title="Expand disk (grows its PVC)">
+                          <IconButton
+                            size="small"
+                            aria-label="Expand disk"
+                            onClick={() =>
+                              setExpandPvc({ pvc: diskPvc(disk) as string, disk: disk.name })
+                            }
+                          >
+                            <Icon icon="mdi:resize" />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+                      {disk.name === osDisk ? (
+                        <Tooltip title="The OS disk cannot be removed here (use the YAML editor)">
+                          <span>
+                            <IconButton size="small" disabled aria-label="Remove disk">
+                              <Icon icon="mdi:delete" />
+                            </IconButton>
+                          </span>
+                        </Tooltip>
+                      ) : (
+                        <IconButton
+                          size="small"
+                          onClick={() => removeDisk(index)}
+                          disabled={showDiskForm}
+                          aria-label="Remove disk"
+                        >
+                          <Icon icon="mdi:delete" />
+                        </IconButton>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -3515,6 +3831,18 @@ export default function VMFormFull({
           >
             Add Disk
           </Button>
+
+          {expandPvc && (
+            <ExpandPvcDialog
+              open
+              namespace={namespace}
+              pvcName={expandPvc.pvc}
+              diskName={expandPvc.disk}
+              isOsDisk={expandPvc.disk === osDisk}
+              onClose={() => setExpandPvc(null)}
+              onExpanded={size => setPvcSizes(prev => ({ ...prev, [expandPvc.pvc]: size }))}
+            />
+          )}
 
           {/* Disk Add/Edit Form */}
           {showDiskForm && (
@@ -3553,6 +3881,42 @@ export default function VMFormFull({
               </Box>
 
               <Grid container spacing={2}>
+                {lockDiskStorage && (
+                  <Grid item xs={12}>
+                    <Alert
+                      severity="info"
+                      action={
+                        editedDiskPvc ? (
+                          <Button
+                            size="small"
+                            color="inherit"
+                            startIcon={<Icon icon="mdi:resize" />}
+                            onClick={() =>
+                              setExpandPvc({ pvc: editedDiskPvc, disk: editedDisk?.name || '' })
+                            }
+                          >
+                            Expand…
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {editedIsOsDisk
+                        ? 'This is the OS disk'
+                        : editedDisk?.unknownSource && !diskHasExistingDataVolume(editedDisk)
+                        ? "The form cannot edit this disk's DataVolume source"
+                        : dvListed && pvcListed
+                        ? "This disk's DataVolume already exists"
+                        : "Could not check whether this disk's DataVolume exists"}
+                      , so its source and storage settings cannot be changed here.{' '}
+                      {editedDiskPvc
+                        ? 'To grow it, use Expand (changes its PVC at once).'
+                        : 'To grow it, expand its PVC.'}{' '}
+                      {editedIsOsDisk
+                        ? 'The interface (bus) can be changed.'
+                        : 'To use another source, remove the disk and add a new one.'}
+                    </Alert>
+                  </Grid>
+                )}
                 <Grid item xs={6}>
                   <Typography
                     variant="caption"
@@ -3579,6 +3943,7 @@ export default function VMFormFull({
                   </Typography>
                   <FormControl fullWidth size="small">
                     <Select
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceType}
                       onChange={e =>
                         setDiskFormData({
@@ -3617,6 +3982,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -3639,6 +4005,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={pvcs}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3662,6 +4029,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={volumeSnapshots}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceDetail || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3682,6 +4050,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3700,6 +4069,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -3729,6 +4099,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={namespaces}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceNamespace || namespace}
                         onChange={(_, newValue) => {
                           const ns = newValue || namespace;
@@ -3756,6 +4127,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={cloneSourcePvcs[diskFormData.sourceNamespace || namespace] || []}
+                        disabled={lockDiskStorage}
                         value={diskFormData.sourceDetail || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3776,6 +4148,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3794,6 +4167,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -3822,6 +4196,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={dataVolumes}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3846,6 +4221,7 @@ export default function VMFormFull({
                       <Select
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.dataVolumeSourceType || 'http'}
                         onChange={e =>
                           setDiskFormData({
@@ -3877,6 +4253,7 @@ export default function VMFormFull({
                         <TextField
                           fullWidth
                           size="small"
+                          disabled={lockDiskStorage}
                           value={diskFormData.dataVolumeUrl || ''}
                           onChange={e =>
                             setDiskFormData({ ...diskFormData, dataVolumeUrl: e.target.value })
@@ -3899,6 +4276,7 @@ export default function VMFormFull({
                         <TextField
                           fullWidth
                           size="small"
+                          disabled={lockDiskStorage}
                           value={diskFormData.dataVolumeUrl || ''}
                           onChange={e =>
                             setDiskFormData({ ...diskFormData, dataVolumeUrl: e.target.value })
@@ -3928,6 +4306,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -3946,6 +4325,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -3974,6 +4354,7 @@ export default function VMFormFull({
                       fullWidth
                       size="small"
                       options={pvcs}
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={(_, newValue) =>
                         setDiskFormData({ ...diskFormData, sourceDetail: newValue || undefined })
@@ -3995,6 +4376,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -4031,6 +4413,7 @@ export default function VMFormFull({
                     <TextField
                       fullWidth
                       size="small"
+                      disabled={lockDiskStorage}
                       value={diskFormData.sourceDetail || ''}
                       onChange={e =>
                         setDiskFormData({ ...diskFormData, sourceDetail: e.target.value })
@@ -4054,6 +4437,7 @@ export default function VMFormFull({
                       <TextField
                         fullWidth
                         size="small"
+                        disabled={lockDiskStorage}
                         value={diskFormData.size?.replace(/[^0-9]/g, '') || '10'}
                         onChange={e => {
                           const unit = diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi';
@@ -4072,6 +4456,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.size?.match(/[A-Za-z]+$/)?.[0] || 'Gi'}
                           onChange={e => {
                             const num = diskFormData.size?.replace(/[^0-9]/g, '') || '10';
@@ -4105,12 +4490,26 @@ export default function VMFormFull({
                         })
                       }
                     >
-                      <MenuItem value="virtio">VirtIO</MenuItem>
+                      {/* A CD-ROM cannot use the virtio bus */}
+                      {diskFormData.deviceKind !== 'cdrom' && (
+                        <MenuItem value="virtio">VirtIO</MenuItem>
+                      )}
                       <MenuItem value="sata">SATA</MenuItem>
                       <MenuItem value="scsi">SCSI</MenuItem>
                     </Select>
                   </FormControl>
                 </Grid>
+                {editMode && editedDisk && diskFormData.bus !== editedDisk.bus && (
+                  <Grid item xs={12}>
+                    <Alert severity="warning">
+                      The guest will see this disk on a {diskFormData.bus.toUpperCase()} controller
+                      after the next start. It needs a driver for that bus (Windows: install the
+                      virtio drivers before moving a disk to VirtIO), and names like /dev/vda or
+                      /dev/sda change, so fstab entries that use them may break.
+                      {editedIsOsDisk && ' If the driver is missing, the VM will not boot.'}
+                    </Alert>
+                  </Grid>
+                )}
 
                 {/* Storage-related fields for types that create new storage */}
                 {['blank', 'snapshot', 'clone', 'dataVolume'].includes(diskFormData.sourceType) && (
@@ -4127,6 +4526,7 @@ export default function VMFormFull({
                         fullWidth
                         size="small"
                         options={storageClasses}
+                        disabled={lockDiskStorage}
                         value={diskFormData.storageClass || ''}
                         onChange={(_, newValue) =>
                           setDiskFormData({ ...diskFormData, storageClass: newValue || undefined })
@@ -4151,6 +4551,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.accessMode || 'ReadWriteOnce'}
                           onChange={e =>
                             setDiskFormData({
@@ -4179,6 +4580,7 @@ export default function VMFormFull({
                       </Typography>
                       <FormControl fullWidth size="small">
                         <Select
+                          disabled={lockDiskStorage}
                           value={diskFormData.volumeMode || 'Block'}
                           onChange={e =>
                             setDiskFormData({
@@ -4197,6 +4599,7 @@ export default function VMFormFull({
                       <FormControlLabel
                         control={
                           <Checkbox
+                            disabled={lockDiskStorage}
                             checked={diskFormData.preallocation || false}
                             onChange={e =>
                               setDiskFormData({ ...diskFormData, preallocation: e.target.checked })
@@ -4324,7 +4727,11 @@ export default function VMFormFull({
                         )}
                       </TableCell>
                       <TableCell align="right">
-                        <IconButton size="small" onClick={() => removeDisk(realIndex)}>
+                        <IconButton
+                          size="small"
+                          onClick={() => removeDisk(realIndex)}
+                          disabled={showDiskForm}
+                        >
                           <Icon icon="mdi:delete" />
                         </IconButton>
                       </TableCell>
@@ -5229,7 +5636,8 @@ export default function VMFormFull({
                   color="text.secondary"
                   sx={{ display: 'block', ml: 4 }}
                 >
-                  Adds both vmx (Intel) and svm (AMD) CPU features with policy: require
+                  Adds the vmx (Intel) and svm (AMD) CPU features with policy: optional, so the VM
+                  can run on either kind of node
                 </Typography>
               </Box>
             )}
@@ -5262,7 +5670,11 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Cloud-Init (CloudInitNoCloud) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
+                      {/* The volume type actually used: cloud-init can also be on a ConfigDrive */}
+                      Cloud-Init (
+                      {userDataVolume?.key === 'cloudInitConfigDrive'
+                        ? 'ConfigDrive'
+                        : 'NoCloud'}) <InfoTooltip text={TOOLTIPS.cloudInitNoCloud} />
                     </>
                   }
                 />
@@ -5271,8 +5683,7 @@ export default function VMFormFull({
                   control={<Radio />}
                   label={
                     <>
-                      Ignition (CloudInitConfigDrive){' '}
-                      <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
+                      Ignition (ConfigDrive) <InfoTooltip text={TOOLTIPS.cloudInitConfigDrive} />
                     </>
                   }
                 />
@@ -5788,7 +6199,12 @@ export default function VMFormFull({
             <Box sx={{ mb: 2 }}>
               <FormControlLabel
                 control={
-                  <Checkbox checked={enableSmm} onChange={e => handleSmmChange(e.target.checked)} />
+                  <Checkbox
+                    checked={enableSmm}
+                    // Secure Boot needs SMM: once on, it cannot be turned off while Secure Boot is
+                    disabled={firmwareType === 'uefi-secure' && enableSmm}
+                    onChange={e => handleSmmChange(e.target.checked)}
+                  />
                 }
                 label="System Management Mode (SMM)"
               />
@@ -5796,6 +6212,11 @@ export default function VMFormFull({
                 Required for UEFI Secure Boot — enables the System Management Mode firmware
                 interface
               </Typography>
+              {firmwareType === 'uefi-secure' && !enableSmm && (
+                <Typography variant="caption" color="warning.main" sx={{ display: 'block', ml: 4 }}>
+                  Secure Boot is on but SMM is not: turn SMM on, or the VM may be rejected
+                </Typography>
+              )}
             </Box>
           </Box>
 
