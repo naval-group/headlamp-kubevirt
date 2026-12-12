@@ -41,9 +41,27 @@ import React, { useState } from 'react';
 import useFeatureGate from '../../hooks/useFeatureGate';
 import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
+import {
+  addCdromDrive,
+  cdromHotplugAvailable,
+  ejectCdromMedia,
+  getCdromDrives,
+  insertCdromMedia,
+  nextCdromName,
+  removeCdromDrive,
+} from '../../utils/cdrom';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
+import { parseQuantity } from '../../utils/quantity';
 import { TOOLTIPS } from '../../utils/tooltips';
+import {
+  getGuestMemory,
+  hugepagesMemoryError,
+  MemoryUnit,
+  toFormMemory,
+  vmMemoryError,
+  withGuestMemory,
+} from '../../utils/vmMemory';
 import DataSource from '../BootableVolumes/DataSource';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import InfoTooltip from '../common/InfoTooltip';
@@ -52,6 +70,7 @@ import CatalogButton from '../DataImportCrons/CatalogButton';
 import ImageCatalogPicker, { CatalogSelection } from '../DataImportCrons/ImageCatalogPicker';
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import NetworkAttachmentDefinition from '../NetworkAttachmentDefinitions/NetworkAttachmentDefinition';
+import CdromMediaDialog, { CdromMediaOption } from './CdromMediaDialog';
 import type { VMArchitecture } from './vmArchitecture';
 import {
   DEFAULT_VM_ARCHITECTURE,
@@ -352,11 +371,11 @@ export default function VMFormFull({
 
   // Custom CPU/Memory
   const customCpu = resource.spec?.template?.spec?.domain?.cpu?.cores?.toString() || '2';
-  const customMemoryValue =
-    resource.spec?.template?.spec?.domain?.resources?.requests?.memory || '4Gi';
-  const customMemoryMatch = customMemoryValue.match(/^(\d+)(Mi|Gi)$/);
-  const customMemory = customMemoryMatch ? customMemoryMatch[1] : '4';
-  const customMemoryUnit = (customMemoryMatch ? customMemoryMatch[2] : 'Gi') as 'Mi' | 'Gi';
+  // Guest memory: memory.guest (older VMs: resources.requests/limits.memory)
+  const guestMemory = getGuestMemory(resource.spec?.template?.spec?.domain);
+  const customMemoryForm = toFormMemory(guestMemory);
+  const customMemory = customMemoryForm?.value ?? '';
+  const customMemoryUnit: MemoryUnit = customMemoryForm?.unit ?? 'Gi';
 
   // Advanced CPU topology
   const cpuTopology = resource.spec?.template?.spec?.domain?.cpu;
@@ -406,10 +425,20 @@ export default function VMFormFull({
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
 
+    // CD-ROM drives are listed separately (editing them as disks would turn them into disks)
+    const cdromNames = new Set(
+      disks
+        .filter((d: KubeResourceBuilder) => d.cdrom !== undefined)
+        .map((d: KubeResourceBuilder) => d.name)
+    );
+
     // Parse volumes, excluding cloudinitdisk and rootdisk
     const additionalVolumes = volumes.filter(
       (v: KubeResourceBuilder) =>
-        v.name !== 'cloudinitdisk' && !v.name?.includes('root') && !v.name?.includes('boot')
+        v.name !== 'cloudinitdisk' &&
+        !v.name?.includes('root') &&
+        !v.name?.includes('boot') &&
+        !cdromNames.has(v.name)
     );
 
     return additionalVolumes.map((vol: KubeResourceBuilder) => {
@@ -666,6 +695,9 @@ export default function VMFormFull({
     !!resource.spec?.template?.spec?.domain?.firmware?.bootloader?.efi?.persistent;
   const isUefi = firmwareType === 'uefi';
   const hugepages = resource.spec?.template?.spec?.domain?.memory?.hugepages?.pageSize || '';
+  const memoryHugepagesError = hugepagesMemoryError(guestMemory, hugepages);
+  // Same check as the dialog's Save (validateVM), so what the form shows is what blocks saving
+  const memoryError = vmMemoryError(resource.spec?.template?.spec?.domain);
   const timezone = resource.spec?.template?.spec?.domain?.clock?.timezone || '';
 
   // Performance
@@ -734,6 +766,30 @@ export default function VMFormFull({
     ignitionDataSecret ? 'secret' : ignitionDataBase64 ? 'base64' : 'inline'
   );
   const [showDiskForm, setShowDiskForm] = useState(false);
+  // CD-ROM drives
+  const cdromDrives = getCdromDrives(resource.spec?.template?.spec);
+  const cdromHotplug = cdromHotplugAvailable();
+  const [cdromDialog, setCdromDialog] = useState<
+    { mode: 'add' } | { mode: 'insert'; drive: string } | null
+  >(null);
+  const [cdromName, setCdromName] = useState('');
+  const [cdromError, setCdromError] = useState<string | null>(null);
+  const cdromUsedClaims: string[] = (resource.spec?.template?.spec?.volumes || [])
+    .map((v: KubeResourceBuilder) => v.dataVolume?.name || v.persistentVolumeClaim?.claimName)
+    .filter(Boolean);
+  const confirmCdrom = (media: CdromMediaOption | null) => {
+    if (!cdromDialog) return;
+    try {
+      if (cdromDialog.mode === 'add') {
+        onChange(addCdromDrive(resource, cdromName.trim(), media || undefined));
+      } else if (media) {
+        onChange(insertCdromMedia(resource, cdromDialog.drive, media));
+      }
+      setCdromDialog(null);
+    } catch (err) {
+      setCdromError(err instanceof Error ? err.message : String(err));
+    }
+  };
   const [diskEditIndex, setDiskEditIndex] = useState<number | null>(null);
   const [diskFormData, setDiskFormData] = useState<AdditionalDisk>({
     name: '',
@@ -1075,28 +1131,6 @@ export default function VMFormFull({
     });
   };
 
-  const updateResources = (updates: KubeResourceBuilder) => {
-    onChange({
-      ...resource,
-      spec: {
-        ...resource.spec,
-        template: {
-          ...resource.spec?.template,
-          spec: {
-            ...resource.spec?.template?.spec,
-            domain: {
-              ...resource.spec?.template?.spec?.domain,
-              resources: {
-                ...resource.spec?.template?.spec?.domain?.resources,
-                ...updates,
-              },
-            },
-          },
-        },
-      },
-    });
-  };
-
   // Handler functions
   const handleNameChange = (value: string) => {
     // Just update the name; the boot volume useEffect below keeps
@@ -1235,9 +1269,10 @@ export default function VMFormFull({
       // Clear custom resources, set placeholder instancetype
       const newSpec = { ...resource.spec };
       if (newSpec.template?.spec?.domain) {
-        const domain = { ...newSpec.template.spec.domain };
+        let domain = { ...newSpec.template.spec.domain };
         delete domain.cpu;
         delete domain.resources;
+        domain = withGuestMemory(domain, undefined);
         newSpec.template = {
           ...newSpec.template,
           spec: {
@@ -1271,10 +1306,9 @@ export default function VMFormFull({
                 cpu: {
                   cores: 2,
                 },
-                resources: {
-                  requests: {
-                    memory: '2Gi',
-                  },
+                memory: {
+                  ...newSpec.template?.spec?.domain?.memory,
+                  guest: '2Gi',
                 },
               },
             },
@@ -1308,12 +1342,58 @@ export default function VMFormFull({
     }
   };
 
-  const handleCustomMemoryChange = (value: string, unit: 'Mi' | 'Gi') => {
+  // The domain as loaded (before this edit): withGuestMemory decides which memory request and
+  // limit follow the guest memory from it, not from the half-edited value. Taken again when a
+  // different VM or a newer copy arrives: the edit dialog can first render the VM it showed
+  // last and only then switch to the one being edited.
+  const loadedKey = `${resource.metadata?.uid ?? ''}/${resource.metadata?.resourceVersion ?? ''}`;
+  const initialDomainRef = React.useRef({
+    key: loadedKey,
+    domain: resource.spec?.template?.spec?.domain,
+  });
+  if (initialDomainRef.current.key !== loadedKey) {
+    initialDomainRef.current = { key: loadedKey, domain: resource.spec?.template?.spec?.domain };
+  }
+  // Text in the memory box while it is being edited. The spec only takes whole numbers above 0,
+  // so without this the box could not be emptied to type a new value (2 -> "" -> 3 became 23).
+  const [memoryDraft, setMemoryDraft] = useState<string | null>(null);
+  // Unit shown while editing. Kept fixed while the box has focus: worked out from the saved value
+  // it could change mid-typing (1024 MiB is exactly 1 GiB, so the next digit would be in GiB).
+  const [memoryUnitDraft, setMemoryUnitDraft] = useState<MemoryUnit | null>(null);
+  const shownMemoryUnit: MemoryUnit = memoryUnitDraft ?? customMemoryUnit;
+
+  // Changing the unit keeps the same amount of memory (2 GiB -> 2048 MiB). A value that cannot be
+  // shown exactly in the new unit (e.g. 1536 MiB in GiB, or 4G) empties the box for a new value.
+  const handleMemoryUnitChange = (unit: MemoryUnit) => {
+    setMemoryUnitDraft(unit);
+    const bytes = parseQuantity(guestMemory);
+    const size = unit === 'Gi' ? 2 ** 30 : 2 ** 20;
+    if (bytes && bytes % size === 0) {
+      const value = String(bytes / size);
+      setMemoryDraft(value);
+      handleCustomMemoryChange(value, unit);
+    } else {
+      setMemoryDraft('');
+    }
+  };
+
+  const handleCustomMemoryChange = (value: string, unit: MemoryUnit) => {
     const amount = parseInt(value);
     if (!isNaN(amount) && amount > 0) {
-      updateResources({
-        requests: {
-          memory: `${amount}${unit}`,
+      // Replace the whole domain: a request or limit that withGuestMemory removed must go too
+      const domain = withGuestMemory(
+        resource.spec?.template?.spec?.domain || {},
+        `${amount}${unit}`,
+        initialDomainRef.current.domain
+      );
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          template: {
+            ...resource.spec?.template,
+            spec: { ...resource.spec?.template?.spec, domain },
+          },
         },
       });
     }
@@ -3046,8 +3126,8 @@ export default function VMFormFull({
         </Accordion>
       )}
 
-      {/* Resources Section */}
-      <Accordion sx={{ borderLeft: '3px solid #9c27b0' }}>
+      {/* Resources Section (open when the memory settings cannot be saved, to show why) */}
+      <Accordion defaultExpanded={!!memoryError} sx={{ borderLeft: '3px solid #9c27b0' }}>
         <AccordionSummary
           expandIcon={<Icon icon="mdi:chevron-down" />}
           sx={{ bgcolor: 'rgba(156, 39, 176, 0.06)' }}
@@ -3190,15 +3270,32 @@ export default function VMFormFull({
                   <TextField
                     fullWidth
                     label="Memory"
-                    value={customMemory}
-                    onChange={e => handleCustomMemoryChange(e.target.value, customMemoryUnit)}
+                    value={memoryDraft ?? customMemory}
+                    onChange={e => {
+                      setMemoryDraft(e.target.value);
+                      handleCustomMemoryChange(e.target.value, shownMemoryUnit);
+                    }}
+                    onFocus={() => setMemoryUnitDraft(u => u ?? customMemoryUnit)}
+                    // Leaving the box: show the value that will be saved, in its own unit
+                    onBlur={() => {
+                      setMemoryDraft(null);
+                      setMemoryUnitDraft(null);
+                    }}
                     inputProps={{ min: 1, type: 'number' }}
+                    error={!!memoryError}
+                    helperText={
+                      memoryError ||
+                      (memoryDraft === ''
+                        ? `Enter the memory (${guestMemory || 'not set'} is kept until you do)`
+                        : undefined) ||
+                      (guestMemory && !customMemoryForm
+                        ? `Current: ${guestMemory} (shown as entered in the VM spec)`
+                        : 'Guest memory (spec.domain.memory.guest)')
+                    }
                   />
                   <Select
-                    value={customMemoryUnit}
-                    onChange={e =>
-                      handleCustomMemoryChange(customMemory, e.target.value as 'Mi' | 'Gi')
-                    }
+                    value={shownMemoryUnit}
+                    onChange={e => handleMemoryUnitChange(e.target.value as MemoryUnit)}
                     sx={{ minWidth: 80 }}
                   >
                     <MenuItem value="Mi">MiB</MenuItem>
@@ -3507,8 +3604,119 @@ export default function VMFormFull({
                     </TableCell>
                   </TableRow>
                 ))}
+
+              {/* CD-ROM drives */}
+              {cdromDrives.map(drive => (
+                <TableRow key={`cdrom-${drive.name}`}>
+                  <TableCell>
+                    <Typography variant="body2">{drive.name}</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography
+                      variant="body2"
+                      color={drive.media ? 'text.primary' : 'text.secondary'}
+                    >
+                      {drive.media?.name || drive.otherMedia || 'Empty (no disc)'}
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary">
+                      -
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2">CD-ROM</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2">{drive.bus}</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary">
+                      -
+                    </Typography>
+                  </TableCell>
+                  <TableCell align="right">
+                    <Tooltip title={drive.media ? 'Change disc' : 'Insert disc'}>
+                      <span>
+                        <IconButton
+                          size="small"
+                          disabled={!!drive.otherMedia}
+                          onClick={() => {
+                            setCdromError(null);
+                            setCdromDialog({ mode: 'insert', drive: drive.name });
+                          }}
+                        >
+                          <Icon icon="mdi:disc-player" />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    {cdromHotplug && drive.media && (
+                      <Tooltip title="Eject (leave the drive empty)">
+                        <IconButton
+                          size="small"
+                          onClick={() => onChange(ejectCdromMedia(resource, drive.name))}
+                        >
+                          <Icon icon="mdi:eject" />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    <Tooltip title="Remove drive">
+                      <IconButton
+                        size="small"
+                        onClick={() => onChange(removeCdromDrive(resource, drive.name))}
+                      >
+                        <Icon icon="mdi:delete" />
+                      </IconButton>
+                    </Tooltip>
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
+
+          {/* Add CD-ROM drive */}
+          <Button
+            startIcon={<Icon icon="mdi:disc" />}
+            onClick={() => {
+              setCdromName(nextCdromName(resource.spec?.template?.spec));
+              setCdromError(null);
+              setCdromDialog({ mode: 'add' });
+            }}
+            variant="outlined"
+            sx={{ mb: 3, mr: 1 }}
+            disabled={showDiskForm}
+          >
+            Add CD-ROM Drive
+          </Button>
+          <CdromMediaDialog
+            open={!!cdromDialog}
+            namespace={namespace}
+            title={
+              cdromDialog?.mode === 'insert'
+                ? `Insert disc into ${cdromDialog.drive}`
+                : 'Add CD-ROM drive'
+            }
+            usedClaims={cdromUsedClaims}
+            allowEmpty={cdromDialog?.mode === 'add' && cdromHotplug}
+            confirmLabel={cdromDialog?.mode === 'add' ? 'Add drive' : 'Insert'}
+            error={cdromError}
+            onClose={() => setCdromDialog(null)}
+            onConfirm={confirmCdrom}
+          >
+            {cdromDialog?.mode === 'add' && (
+              <TextField
+                size="small"
+                label="Drive name"
+                value={cdromName}
+                onChange={e => setCdromName(e.target.value)}
+                helperText={
+                  cdromHotplug
+                    ? 'SATA CD-ROM drive. Discs can be inserted and ejected while the VM runs.'
+                    : 'SATA CD-ROM drive. Choose a disc: empty drives and live insert/eject need declarative volume hotplug (remove the deprecated HotplugVolumes gate).'
+                }
+              />
+            )}
+          </CdromMediaDialog>
 
           {/* Add Disk Button */}
           <Button
@@ -5566,6 +5774,11 @@ export default function VMFormFull({
                 Pre-allocates large memory pages for the VM — reduces TLB misses and improves
                 performance. Requires hugepages to be configured on the host nodes.
               </Typography>
+              {memoryHugepagesError && (
+                <Typography variant="caption" color="error" sx={{ mt: 0.5, display: 'block' }}>
+                  {memoryHugepagesError}
+                </Typography>
+              )}
             </FormControl>
           </Box>
 
