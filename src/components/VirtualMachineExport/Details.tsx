@@ -21,23 +21,8 @@ import {
 import React, { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { ExportVolume, KubeCondition, KubeServiceSubset } from '../../types';
+import { buildCurlCommand, exportDownload, MASKED_TOKEN, safeHttpUrl } from './exportCommands';
 import VirtualMachineExport from './VirtualMachineExport';
-
-/**
- * Replaces the internal service hostname in a URL with localhost:<port>.
- * e.g. https://virt-export-xxx.default.svc/volumes/disk.img → https://localhost:8443/volumes/disk.img
- */
-function rewriteUrl(url: string, localPort: string): string {
-  const port = /^\d{1,5}$/.test(localPort) ? localPort : '8443';
-  try {
-    const parsed = new URL(url);
-    parsed.hostname = 'localhost';
-    parsed.port = port;
-    return parsed.toString();
-  } catch {
-    return url.replace(/https?:\/\/[^/]+/, `https://localhost:${port}`);
-  }
-}
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -58,14 +43,142 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
+const commandSx = {
+  p: 1,
+  bgcolor: 'rgba(0, 0, 0, 0.06)',
+  borderRadius: '4px',
+  fontFamily: 'monospace',
+  fontSize: '0.75rem',
+  pr: 5,
+  overflowX: 'auto',
+  whiteSpace: 'pre-wrap',
+  wordBreak: 'break-all',
+} as const;
+
+/** A command shown with the token masked; the copy button copies the real command. */
+function CommandBox({ shown, copy, active }: { shown: string; copy: string; active?: boolean }) {
+  return (
+    <Box sx={{ position: 'relative' }}>
+      <Box
+        sx={{ ...commandSx, ...(active ? { bgcolor: 'rgba(46, 125, 50, 0.06)' } : {}) }}
+        data-testid="curl-command"
+      >
+        {shown}
+      </Box>
+      <Box sx={{ position: 'absolute', bottom: 4, right: 4 }}>
+        <CopyButton text={copy} />
+      </Box>
+    </Box>
+  );
+}
+
+/** The export's CA certificate, to save as `caFile` for `curl --cacert`. */
+function CaCertificate({ cert, caFile }: { cert: string; caFile: string }) {
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([cert], { type: 'application/x-pem-file' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = caFile;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1, flexWrap: 'wrap' }}>
+      <Typography variant="body2" color="text.secondary">
+        Save the export CA certificate as <code>{caFile}</code>:
+      </Typography>
+      <Button size="small" startIcon={<Icon icon="mdi:download" />} onClick={download}>
+        Download
+      </Button>
+      <CopyButton text={cert} />
+    </Box>
+  );
+}
+
+/** curl commands for each volume/format: verified with --cacert when a cert is known, -k as a labelled fallback. */
+function CurlCommands({
+  volumes,
+  localPort,
+  token,
+  cert,
+  caFile,
+  active,
+}: {
+  volumes: ExportVolume[];
+  localPort: string;
+  token: string;
+  cert?: string;
+  caFile: string;
+  active?: boolean;
+}) {
+  return (
+    <>
+      {cert && <CaCertificate cert={cert} caFile={caFile} />}
+      {volumes.map((volume, idx) => (
+        <Box key={idx} sx={{ mb: 1 }}>
+          <Typography variant="body2" fontWeight="bold" sx={{ mb: 0.5 }}>
+            {volume.name}
+          </Typography>
+          {volume.formats?.map((format, fIdx) => {
+            const base = { ...exportDownload(volume.name, format.format, format.url), localPort };
+            const command = (withCa: boolean, shownToken: string) =>
+              buildCurlCommand({
+                ...base,
+                token: shownToken,
+                caFile: withCa ? caFile : undefined,
+              });
+            const masked = token ? MASKED_TOKEN : '';
+            return (
+              <Box key={fIdx} sx={{ ml: 2, mb: 1 }}>
+                <Chip label={format.format} size="small" variant="outlined" sx={{ mb: 0.5 }} />
+                {format.format === 'dir' && (
+                  <Typography variant="caption" color="text.secondary" component="div">
+                    Lists the files in the volume. Add a file name to the URL to download it, or use
+                    tar.gz for the whole volume.
+                  </Typography>
+                )}
+                {cert && (
+                  <CommandBox
+                    shown={command(true, masked)}
+                    copy={command(true, token)}
+                    active={active}
+                  />
+                )}
+                <Typography variant="caption" color="warning.main" component="div" sx={{ mt: 0.5 }}>
+                  {cert
+                    ? 'Fallback, insecure (-k skips the TLS certificate check):'
+                    : 'Insecure: no export certificate available, -k skips the TLS certificate check'}
+                </Typography>
+                <CommandBox
+                  shown={command(false, masked)}
+                  copy={command(false, token)}
+                  active={active && !cert}
+                />
+              </Box>
+            );
+          })}
+        </Box>
+      ))}
+    </>
+  );
+}
+
 interface DownloadAccessProps {
   serviceName: string;
   namespace: string;
   volumes: ExportVolume[];
   tokenSecretRef?: string;
+  /** PEM CA certificate of the export server (status.links.internal.cert) */
+  cert?: string;
 }
 
-function DownloadAccess({ serviceName, namespace, volumes, tokenSecretRef }: DownloadAccessProps) {
+export function DownloadAccess({
+  serviceName,
+  namespace,
+  volumes,
+  tokenSecretRef,
+  cert,
+}: DownloadAccessProps) {
   const [accessMode, setAccessMode] = useState<'portforward' | 'cli'>('portforward');
   const [localPort, setLocalPort] = useState('8443');
   const [portForwardActive, setPortForwardActive] = useState(false);
@@ -122,6 +235,7 @@ function DownloadAccess({ serviceName, namespace, volumes, tokenSecretRef }: Dow
   const targetPort = serviceResource?.spec?.ports?.[0]?.targetPort || 8443;
 
   const kubectlCommand = `kubectl port-forward svc/${serviceName} ${localPort}:${servicePort} -n ${namespace}`;
+  const caFile = `${serviceName}-ca.crt`;
 
   const handleStartPortForward = async () => {
     try {
@@ -229,45 +343,13 @@ function DownloadAccess({ serviceName, namespace, volumes, tokenSecretRef }: Dow
           <Typography variant="body2" color="text.secondary" sx={{ mt: 2, mb: 1 }}>
             Then download volumes using:
           </Typography>
-          {volumes.map((volume, idx) => (
-            <Box key={idx} sx={{ mb: 1 }}>
-              <Typography variant="body2" fontWeight="bold" sx={{ mb: 0.5 }}>
-                {volume.name}
-              </Typography>
-              {volume.formats?.map((format, fIdx) => {
-                const localUrl = rewriteUrl(format.url, localPort);
-                const tokenHeader = exportToken
-                  ? ` \\\n  -H "x-kubevirt-export-token: ${exportToken}"`
-                  : '';
-                const curlCmd = `curl -k${tokenHeader} \\\n  -o ${volume.name}.${
-                  format.format === 'gzip' ? 'img.gz' : 'img'
-                } \\\n  "${localUrl}"`;
-                return (
-                  <Box key={fIdx} sx={{ ml: 2, mb: 1, position: 'relative' }}>
-                    <Typography variant="caption" color="text.secondary">
-                      {format.format}:
-                    </Typography>
-                    <Box
-                      sx={{
-                        p: 1,
-                        bgcolor: 'rgba(0, 0, 0, 0.06)',
-                        borderRadius: '4px',
-                        fontFamily: 'monospace',
-                        fontSize: '0.75rem',
-                        pr: 5,
-                        overflowX: 'auto',
-                      }}
-                    >
-                      {curlCmd}
-                    </Box>
-                    <Box sx={{ position: 'absolute', bottom: 4, right: 4 }}>
-                      <CopyButton text={curlCmd} />
-                    </Box>
-                  </Box>
-                );
-              })}
-            </Box>
-          ))}
+          <CurlCommands
+            volumes={volumes}
+            localPort={localPort}
+            token={exportToken}
+            cert={cert}
+            caFile={caFile}
+          />
         </Box>
       )}
 
@@ -327,47 +409,14 @@ function DownloadAccess({ serviceName, namespace, volumes, tokenSecretRef }: Dow
             {portForwardActive ? 'Download with curl:' : 'After starting, download with:'}
           </Typography>
 
-          {volumes.map((volume, idx) => (
-            <Box key={idx} sx={{ mb: 1 }}>
-              <Typography variant="body2" fontWeight="bold" sx={{ mb: 0.5 }}>
-                {volume.name}
-              </Typography>
-              {volume.formats?.map((format, fIdx) => {
-                const localUrl = rewriteUrl(format.url, localPort);
-                const tokenHeader = exportToken
-                  ? ` \\\n  -H "x-kubevirt-export-token: ${exportToken}"`
-                  : '';
-                const curlCmd = `curl -k${tokenHeader} \\\n  -o ${volume.name}.${
-                  format.format === 'gzip' ? 'img.gz' : 'img'
-                } \\\n  "${localUrl}"`;
-                return (
-                  <Box key={fIdx} sx={{ ml: 2, mb: 1, position: 'relative' }}>
-                    <Chip label={format.format} size="small" variant="outlined" sx={{ mb: 0.5 }} />
-                    <Box
-                      sx={{
-                        p: 1,
-                        bgcolor: portForwardActive
-                          ? 'rgba(46, 125, 50, 0.06)'
-                          : 'rgba(0, 0, 0, 0.06)',
-                        borderRadius: '4px',
-                        fontFamily: 'monospace',
-                        fontSize: '0.75rem',
-                        pr: 5,
-                        overflowX: 'auto',
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-all',
-                      }}
-                    >
-                      {curlCmd}
-                    </Box>
-                    <Box sx={{ position: 'absolute', bottom: 4, right: 4 }}>
-                      <CopyButton text={curlCmd} />
-                    </Box>
-                  </Box>
-                );
-              })}
-            </Box>
-          ))}
+          <CurlCommands
+            volumes={volumes}
+            localPort={localPort}
+            token={exportToken}
+            cert={cert}
+            caFile={caFile}
+            active={portForwardActive}
+          />
         </Box>
       )}
     </Box>
@@ -493,14 +542,24 @@ export default function VirtualMachineExportDetails() {
                             sx={{ ml: 2, mt: 0.5, display: 'flex', alignItems: 'center', gap: 0.5 }}
                           >
                             <Chip label={format.format} size="small" variant="outlined" />
-                            <MuiLink
-                              href={format.url}
-                              target="_blank"
-                              rel="noopener"
-                              sx={{ fontSize: '0.85rem' }}
-                            >
-                              {format.url}
-                            </MuiLink>
+                            {safeHttpUrl(format.url) ? (
+                              <MuiLink
+                                href={safeHttpUrl(format.url) as string}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                sx={{ fontSize: '0.85rem' }}
+                              >
+                                {format.url}
+                              </MuiLink>
+                            ) : (
+                              <Typography
+                                variant="body2"
+                                component="span"
+                                sx={{ fontSize: '0.85rem' }}
+                              >
+                                {String(format.url ?? '')}
+                              </Typography>
+                            )}
                           </Box>
                         )
                       )}
@@ -546,6 +605,7 @@ export default function VirtualMachineExportDetails() {
                       namespace={exportNamespace}
                       volumes={internalLinks.volumes}
                       tokenSecretRef={vmExport.status?.tokenSecretRef}
+                      cert={internalLinks.cert}
                     />
                   )}
                 </Box>

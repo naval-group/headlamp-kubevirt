@@ -185,6 +185,8 @@ interface VMFormFullProps {
   resource: KubeResourceBuilder;
   onChange: (resource: KubeResourceBuilder) => void;
   editMode?: boolean;
+  /** Shown instead of the default helper text and locks the namespace field (e.g. editing a template) */
+  namespaceLockedReason?: string;
   showErrors?: boolean;
 }
 
@@ -192,6 +194,7 @@ export default function VMFormFull({
   resource,
   onChange,
   editMode = false,
+  namespaceLockedReason,
   showErrors = false,
 }: VMFormFullProps) {
   const { enqueueSnackbar } = useSnackbar();
@@ -2584,7 +2587,7 @@ export default function VMFormFull({
             options={namespaces}
             value={namespace}
             onChange={(_, newValue) => handleNamespaceChange(newValue || 'default')}
-            disabled={editMode}
+            disabled={editMode || !!namespaceLockedReason}
             renderInput={params => (
               <TextField
                 {...params}
@@ -2593,6 +2596,8 @@ export default function VMFormFull({
                 helperText={
                   showErrors && !namespace
                     ? 'Namespace is required'
+                    : namespaceLockedReason
+                    ? namespaceLockedReason
                     : editMode
                     ? 'Namespace cannot be changed'
                     : 'Namespace for the VM'
