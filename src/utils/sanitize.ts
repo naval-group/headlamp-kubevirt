@@ -91,26 +91,98 @@ export function isValidMdevSelector(value: string): boolean {
   return /^[a-zA-Z0-9 ._-]{1,128}$/.test(value);
 }
 
+/** Max length of a message returned by safeError (longer ones are cut with an ellipsis). */
+export const SAFE_ERROR_MAX_LENGTH = 300;
+
+/** Generic texts for HTTP errors that carry no API message. */
+const STATUS_TEXTS: Record<number, string> = {
+  400: 'Bad request',
+  401: 'Not authenticated',
+  403: 'Permission denied',
+  404: 'Resource not found',
+  409: 'Resource conflict',
+  422: 'Request rejected by validation',
+  429: 'Too many requests',
+};
+
+function statusSummary(status: number): string {
+  if (status >= 500) return 'Server error';
+  return STATUS_TEXTS[status] || `Request failed (HTTP ${status})`;
+}
+
+/** Reason phrases Headlamp puts in front of the API message (`<statusText> - <message>`). */
+const REASON_PHRASES: Record<string, number> = {
+  'bad request': 400,
+  unauthorized: 401,
+  forbidden: 403,
+  'not found': 404,
+  conflict: 409,
+  'unprocessable entity': 422,
+  'too many requests': 429,
+  'internal server error': 500,
+  'bad gateway': 502,
+  'service unavailable': 503,
+  'gateway timeout': 504,
+};
+
+/**
+ * Remove internals that must not be shown in the UI: stack frames, credentials and
+ * query strings in URLs, bearer tokens. Whitespace is collapsed to single spaces.
+ */
+function scrubMessage(msg: string): string {
+  return msg
+    .replace(/\n\s*at [\s\S]*$/, '') // stack trace frames
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, '$1') // user:password@ in URLs
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#][^\s]*/gi, '$1') // URL query / fragment
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Extract a safe, user-friendly message from an error.
  * Logs the full error to console, returns a short summary for the UI.
+ *
+ * - The Kubernetes API message (Status.message, e.g. a webhook denial or a validation
+ *   error) is returned when there is one: Headlamp's ApiProxy throws
+ *   `Error("<statusText> - <message>")` with a numeric `status`.
+ * - An HTTP error without an API message is mapped to a generic text by its status
+ *   (any 5xx -> "Server error").
+ * - Stack frames, URL credentials/query strings and bearer tokens are removed, and the
+ *   result is capped at SAFE_ERROR_MAX_LENGTH characters (never cut at the first '.').
  */
 export function safeError(e: unknown, context: string): string {
   console.error(`[${context}]`, e);
-  const msg = e instanceof Error ? e.message || '' : typeof e === 'string' ? e : '';
-  if (!msg) return 'An unexpected error occurred';
-  // Strip API paths, stack traces, and verbose details
-  if (msg.includes('403') || msg.toLowerCase().includes('forbidden')) return 'Permission denied';
-  if (msg.includes('404') || msg.toLowerCase().includes('not found')) return 'Resource not found';
-  if (msg.includes('409') || msg.toLowerCase().includes('conflict')) return 'Resource conflict';
-  if (msg.includes('422') || msg.toLowerCase().includes('unprocessable')) {
-    // Extract webhook name or reason if present
-    const webhookMatch = msg.match(/admission webhook [""*]*(\S+)/i);
-    if (webhookMatch) return `Rejected by webhook: ${webhookMatch[1].replace(/[""*]/g, '')}`;
-    return 'Request rejected by validation';
+  const obj =
+    e && typeof e === 'object'
+      ? (e as { message?: unknown; status?: unknown; code?: unknown })
+      : null;
+  const raw = typeof e === 'string' ? e : obj && typeof obj.message === 'string' ? obj.message : '';
+  let status =
+    typeof obj?.status === 'number' ? obj.status : typeof obj?.code === 'number' ? obj.code : 0;
+
+  let msg = raw.trim();
+  // "<statusText> - <API message>" (statusText may be empty with HTTP/2)
+  const apiMatch = msg.match(/^([A-Za-z ]*?) ?- ([\s\S]*)$/);
+  if (apiMatch && (status || apiMatch[1].trim().toLowerCase() in REASON_PHRASES)) {
+    status = status || REASON_PHRASES[apiMatch[1].trim().toLowerCase()];
+    msg = apiMatch[2].trim();
+    if (msg === 'undefined') msg = ''; // the response body had no message
+  } else {
+    // A bare status line such as "403", "404 Not Found" or "Internal Server Error"
+    const bare = msg.match(/^(\d{3})\b(?:\s+[A-Za-z ]*)?$/);
+    if (bare) {
+      status = status || Number(bare[1]);
+      msg = '';
+    } else if (msg.toLowerCase() in REASON_PHRASES) {
+      status = status || REASON_PHRASES[msg.toLowerCase()];
+      msg = '';
+    }
   }
-  if (msg.includes('500') || msg.toLowerCase().includes('internal')) return 'Server error';
-  // Return first sentence only, capped at 120 chars
-  const first = msg.split(/[.\n]/)[0].trim();
-  return first.length > 120 ? first.slice(0, 117) + '...' : first;
+
+  msg = scrubMessage(msg);
+  if (!msg) return status ? statusSummary(status) : 'An unexpected error occurred';
+  return msg.length > SAFE_ERROR_MAX_LENGTH
+    ? msg.slice(0, SAFE_ERROR_MAX_LENGTH - 1).trimEnd() + '…'
+    : msg;
 }

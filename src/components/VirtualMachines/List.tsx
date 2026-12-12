@@ -811,9 +811,9 @@ export default function VirtualMachineList() {
         <ResourceEditorDialog
           open={!!viewYamlVM}
           onClose={() => setViewYamlVM(null)}
-          onSave={async () => {}}
+          readOnly
           item={viewYamlVM.jsonData}
-          title={`${viewYamlVM.getName()} (read-only)`}
+          title={viewYamlVM.getName()}
           apiVersion="kubevirt.io/v1"
           kind="VirtualMachine"
         />

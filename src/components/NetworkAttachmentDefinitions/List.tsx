@@ -14,6 +14,7 @@ import BulkDeleteToolbar from '../common/BulkDeleteToolbar';
 import CreateButtonWithMode from '../common/CreateButtonWithMode';
 import CreateResourceDialog from '../common/CreateResourceDialog';
 import StandardRowActions from '../common/StandardRowActions';
+import { validateNADForDialog } from './nadConfig';
 import NADForm from './NADForm';
 import NetworkAttachmentDefinition from './NetworkAttachmentDefinition';
 
@@ -269,7 +270,7 @@ export default function NADList() {
         initialResource={INITIAL_NAD}
         initialTab={createInitialTab}
         formComponent={NADForm}
-        validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+        validate={validateNADForDialog}
       />
     </>
   );

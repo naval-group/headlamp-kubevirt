@@ -106,7 +106,7 @@ export default function ProcessTemplateDialog({
       });
       onClose();
     } catch (err) {
-      setError(safeError('Failed to create VM', err));
+      setError(`Failed to create VM: ${safeError(err, 'template-process')}`);
     } finally {
       setCreating(false);
     }

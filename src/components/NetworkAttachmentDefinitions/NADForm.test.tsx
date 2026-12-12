@@ -79,7 +79,7 @@ describe('NADForm', () => {
   // ─── CNI Type Selection ──────────────────────────────────────────────
 
   describe('CNI Type Selection', () => {
-    it('shows all 8 CNI type cards', () => {
+    it('shows all 9 CNI type cards', () => {
       render(<NADForm resource={makeNAD()} onChange={vi.fn()} />);
 
       expect(screen.getByText('Bridge')).toBeInTheDocument();
@@ -90,6 +90,7 @@ describe('NADForm', () => {
       expect(screen.getByText('SR-IOV')).toBeInTheDocument();
       expect(screen.getByText('PTP')).toBeInTheDocument();
       expect(screen.getByText('TAP')).toBeInTheDocument();
+      expect(screen.getByText('OVS')).toBeInTheDocument();
     });
 
     it('selecting macvlan sets type and default mode', () => {
@@ -579,6 +580,140 @@ describe('NADForm', () => {
       expect(() => {
         render(<NADForm resource={resource} onChange={vi.fn()} />);
       }).not.toThrow();
+    });
+  });
+
+  // ─── Configs the form does not fully understand ─────────────────────
+
+  describe('Preserving unknown config', () => {
+    function rawNAD(config: any) {
+      return { ...makeNAD(), spec: { config: JSON.stringify(config, null, 2) } };
+    }
+
+    it('shows a conflist read-only and offers no fields that would rewrite it', () => {
+      const conflist = {
+        cniVersion: '0.3.1',
+        name: 'networks',
+        plugins: [{ type: 'bridge', bridge: 'br1' }, { type: 'tuning' }],
+      };
+      render(<NADForm resource={rawNAD(conflist)} onChange={vi.fn()} editMode />);
+
+      expect(screen.getByText(/plugin chain/)).toBeInTheDocument();
+      expect(screen.getByTestId('nad-readonly-config')).toHaveTextContent('tuning');
+      expect(screen.queryByText('Macvlan')).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('IPAM Type')).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('CNI Version')).not.toBeInTheDocument();
+    });
+
+    it('shows malformed JSON read-only instead of a default bridge', () => {
+      const resource = { ...makeNAD(), spec: { config: '{"type": "bridge",' } };
+      render(<NADForm resource={resource} onChange={vi.fn()} editMode />);
+
+      expect(screen.getByText(/not valid JSON/)).toBeInTheDocument();
+      expect(screen.queryByLabelText('Bridge Name')).not.toBeInTheDocument();
+    });
+
+    it('keeps whereabouts IPAM and unknown keys when editing plugin fields', () => {
+      const onChange = vi.fn();
+      const ipam = { type: 'whereabouts', range: '10.10.0.0/24', exclude: ['10.10.0.1/32'] };
+      render(
+        <NADForm
+          resource={rawNAD({ cniVersion: '0.3.1', type: 'bridge', bridge: 'br0', ipam, foo: 1 })}
+          onChange={onChange}
+          editMode
+        />
+      );
+
+      expect(screen.getByText(/IPAM type "whereabouts"/)).toBeInTheDocument();
+      expect(screen.queryByLabelText('IPAM Type')).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('Bridge Name'), { target: { value: 'br1' } });
+      const config = getConfig(onChange.mock.calls[0][0]);
+      expect(config.bridge).toBe('br1');
+      expect(config.ipam).toEqual(ipam);
+      expect(config.foo).toBe(1);
+    });
+
+    it('keeps the IPv6 range set of a dual-stack host-local IPAM', () => {
+      const onChange = vi.fn();
+      const ranges = [
+        [{ subnet: '10.10.0.0/24' }],
+        [{ subnet: 'fd00:10::/64', rangeStart: 'fd00:10::10' }],
+      ];
+      render(
+        <NADForm resource={makeNAD({ ipam: { type: 'host-local', ranges } })} onChange={onChange} />
+      );
+
+      const subnets = screen.getAllByLabelText('Subnet *');
+      expect(subnets).toHaveLength(2);
+      fireEvent.change(subnets[0], { target: { value: '10.20.0.0/24' } });
+
+      const config = getConfig(onChange.mock.calls[0][0]);
+      expect(config.ipam.ranges).toEqual([[{ subnet: '10.20.0.0/24' }], ranges[1]]);
+    });
+  });
+
+  // ─── OVS and resource name ──────────────────────────────────────────
+
+  describe('OVS and resource name', () => {
+    it('selecting OVS renders bridge, VLAN and MTU fields', () => {
+      const onChange = vi.fn();
+      const { rerender } = render(<NADForm resource={makeNAD()} onChange={onChange} />);
+      fireEvent.click(screen.getByText('OVS'));
+      const updated = onChange.mock.calls[0][0];
+      expect(getConfig(updated).type).toBe('ovs');
+
+      rerender(<NADForm resource={updated} onChange={onChange} />);
+      fireEvent.change(screen.getByLabelText('VLAN Tag'), { target: { value: '100' } });
+      expect(getConfig(onChange.mock.calls[1][0]).vlan).toBe(100);
+      expect(screen.getByLabelText('OVS Bridge *')).toBeInTheDocument();
+      expect(screen.getByLabelText('MTU')).toBeInTheDocument();
+    });
+
+    it('shows and edits OVS trunk VLANs; other fields leave the trunk untouched', () => {
+      const onChange = vi.fn();
+      const trunk = [{ id: 7 }, { minID: 20, maxID: 25 }];
+      const { rerender } = render(
+        <NADForm resource={makeNAD({ type: 'ovs', bridge: 'br1', trunk })} onChange={onChange} />
+      );
+      const field = screen.getByLabelText('Trunk VLANs') as HTMLInputElement;
+      expect(field.value).toBe('7,20-25');
+
+      fireEvent.change(screen.getByLabelText('MTU'), { target: { value: '1508' } });
+      expect(getConfig(onChange.mock.calls[0][0]).trunk).toEqual(trunk);
+
+      fireEvent.change(field, { target: { value: '7,20-25,100' } });
+      expect(getConfig(onChange.mock.calls[1][0]).trunk).toEqual([...trunk, { id: 100 }]);
+
+      fireEvent.change(field, { target: { value: '7,5000' } });
+      expect(screen.getByText(/"5000" is not a VLAN ID/)).toBeInTheDocument();
+      const bad = onChange.mock.calls[2][0];
+      rerender(<NADForm resource={bad} onChange={onChange} showErrors />);
+      expect(screen.getAllByText(/trunk VLANs must be VLAN IDs or ranges/).length).toBeGreaterThan(
+        0
+      );
+
+      fireEvent.change(screen.getByLabelText('Trunk VLANs'), { target: { value: '' } });
+      expect(getConfig(onChange.mock.calls.at(-1)[0]).trunk).toBeUndefined();
+    });
+
+    it('writes the resourceName annotation for SR-IOV', () => {
+      const onChange = vi.fn();
+      render(<NADForm resource={makeNAD({ type: 'sriov' })} onChange={onChange} />);
+
+      fireEvent.change(screen.getByLabelText('Resource Name *'), {
+        target: { value: 'vendor.example/vf' },
+      });
+      const updated = onChange.mock.calls[0][0];
+      expect(updated.metadata.annotations['k8s.v1.cni.cncf.io/resourceName']).toBe(
+        'vendor.example/vf'
+      );
+    });
+
+    it('lists validation errors when showErrors is set', () => {
+      render(<NADForm resource={makeNAD({ type: 'vlan' })} onChange={vi.fn()} showErrors />);
+
+      expect(screen.getByText('VLAN: master interface is required')).toBeInTheDocument();
     });
   });
 });
