@@ -28,6 +28,7 @@ import { useIPAMCRDAvailable } from '../../utils/ipamCrd';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { buildLaunchTemplate } from '../../utils/launchTemplate';
 import { safeError } from '../../utils/sanitize';
+import { getGuestMemory, quantityToBytes } from '../../utils/vmMemory';
 import { shortAccessModes } from '../../utils/volumeDialog';
 import DataVolume from '../BootableVolumes/DataVolume';
 import ConfirmDialog from '../common/ConfirmDialog';
@@ -44,6 +45,7 @@ import VirtualMachineSnapshot from '../VirtualMachineSnapshot/VirtualMachineSnap
 import SaveAsTemplateDialog from '../VirtualMachineTemplate/SaveAsTemplateDialog';
 import VMConsole from '../VMConsole/VMConsole';
 import VMDoctorDialog from '../VMDoctor/VMDoctorDialog';
+import CdromPanel from './CdromPanel';
 import CloneDialog from './CloneDialog';
 import CloneVolumeDialog from './CloneVolumeDialog';
 import FloatingNav from './FloatingNav';
@@ -51,7 +53,7 @@ import VMMetrics from './Metrics';
 import MigrateVolumeDialog from './MigrateVolumeDialog';
 import ResolveVolumeMigrationDialog from './ResolveVolumeMigrationDialog';
 import VirtualMachine from './VirtualMachine';
-import VMFormWrapper from './VMFormWrapper';
+import VMFormWrapper, { validateVM } from './VMFormWrapper';
 import { getVMStatusConfig } from './VMStatusChip';
 
 /** Local alias for backward compat with references in this file */
@@ -84,12 +86,9 @@ function getPendingChanges(
   }
 
   // Memory
-  const vmMem =
-    vm.spec?.template?.spec?.domain?.resources?.requests?.memory ||
-    vm.spec?.template?.spec?.domain?.memory?.guest;
-  const vmiMem =
-    vmi.spec.domain?.resources?.requests?.memory || vmi.spec.domain?.resources?.limits?.memory;
-  if (vmMem && vmiMem && vmMem !== vmiMem) {
+  const vmMem = getGuestMemory(vm.spec?.template?.spec?.domain);
+  const vmiMem = getGuestMemory(vmi.spec.domain);
+  if (vmMem && vmiMem && quantityToBytes(vmMem) !== quantityToBytes(vmiMem)) {
     changes.push(`Memory: ${vmiMem} → ${vmMem}`);
   }
 
@@ -1716,6 +1715,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
                       </SectionBox>
                     );
                   })()}
+                  {name && namespace && <CdromPanel namespace={namespace} name={name} />}
                 </Box>
               ),
             },
@@ -2032,7 +2032,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           initialResource={vmItem.jsonData}
           editMode
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       {vmItem && showLaunchLikeThis && (
@@ -2043,7 +2043,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           resourceClass={VirtualMachine}
           initialResource={buildLaunchTemplate(vmItem.jsonData)}
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       <VMDoctorDialog
