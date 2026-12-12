@@ -1,5 +1,5 @@
 import { Icon } from '@iconify/react';
-import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
+import { ApiProxy, useTranslation } from '@kinvolk/headlamp-plugin/lib';
 import {
   Link,
   Resource,
@@ -19,15 +19,18 @@ import {
 } from '@mui/material';
 import { useSnackbar } from 'notistack';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router-dom';
 import useFeatureGate from '../../hooks/useFeatureGate';
 import useVMActions from '../../hooks/useVMActions';
 import { VMIData, VMIStatusNetworkInterface, VMIVolumeStatus } from '../../types';
 import { formatDuration } from '../../utils/formatDuration';
+import { useIPAMCRDAvailable } from '../../utils/ipamCrd';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { buildLaunchTemplate } from '../../utils/launchTemplate';
+import useMetricsDisabled from '../../utils/metricsDisabled';
+import { parseQuantity } from '../../utils/quantity';
 import { safeError } from '../../utils/sanitize';
+import { getGuestMemory } from '../../utils/vmMemory';
 import { shortAccessModes } from '../../utils/volumeDialog';
 import DataVolume from '../BootableVolumes/DataVolume';
 import ConfirmDialog from '../common/ConfirmDialog';
@@ -44,6 +47,7 @@ import VirtualMachineSnapshot from '../VirtualMachineSnapshot/VirtualMachineSnap
 import SaveAsTemplateDialog from '../VirtualMachineTemplate/SaveAsTemplateDialog';
 import VMConsole from '../VMConsole/VMConsole';
 import VMDoctorDialog from '../VMDoctor/VMDoctorDialog';
+import CdromPanel from './CdromPanel';
 import CloneDialog from './CloneDialog';
 import CloneVolumeDialog from './CloneVolumeDialog';
 import FloatingNav from './FloatingNav';
@@ -51,7 +55,7 @@ import VMMetrics from './Metrics';
 import MigrateVolumeDialog from './MigrateVolumeDialog';
 import ResolveVolumeMigrationDialog from './ResolveVolumeMigrationDialog';
 import VirtualMachine from './VirtualMachine';
-import VMFormWrapper from './VMFormWrapper';
+import VMFormWrapper, { validateVM } from './VMFormWrapper';
 import { getVMStatusConfig } from './VMStatusChip';
 
 /** Local alias for backward compat with references in this file */
@@ -84,12 +88,9 @@ function getPendingChanges(
   }
 
   // Memory
-  const vmMem =
-    vm.spec?.template?.spec?.domain?.resources?.requests?.memory ||
-    vm.spec?.template?.spec?.domain?.memory?.guest;
-  const vmiMem =
-    vmi.spec.domain?.resources?.requests?.memory || vmi.spec.domain?.resources?.limits?.memory;
-  if (vmMem && vmiMem && vmMem !== vmiMem) {
+  const vmMem = getGuestMemory(vm.spec?.template?.spec?.domain);
+  const vmiMem = getGuestMemory(vmi.spec.domain);
+  if (vmMem && vmiMem && parseQuantity(vmMem) !== parseQuantity(vmiMem)) {
     changes.push(`Memory: ${vmiMem} → ${vmMem}`);
   }
 
@@ -122,7 +123,7 @@ export interface VirtualMachineDetailsProps {
 export default function VirtualMachineDetails(props: VirtualMachineDetailsProps) {
   const params = useParams<{ namespace: string; name: string }>();
   const { name = params.name, namespace = params.namespace } = props;
-  const { t } = useTranslation('glossary');
+  const { t } = useTranslation();
   const { enqueueSnackbar } = useSnackbar();
   const [showConsole, setShowConsole] = useState(false);
   const [consoleTab, setConsoleTab] = useState<'vnc' | 'terminal'>('vnc');
@@ -135,6 +136,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
   const [showMigrateDialog, setShowMigrateDialog] = useState(false);
   const [showSaveAsTemplate, setShowSaveAsTemplate] = useState(false);
   const [showResolveDialog, setShowResolveDialog] = useState(false);
+  const metricsDisabled = useMetricsDisabled();
   const [vmItem] = VirtualMachine.useGet(name, namespace);
   const { actions: vmActions } = useVMActions(vmItem);
 
@@ -142,11 +144,9 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
   const [vmiData, setVmiData] = useState<VMIData | null>(null);
   const [podDeleteConfirm, setPodDeleteConfirm] = useState<'delete' | 'force' | null>(null);
 
-  // Fetch IPAMClaims for this VM (filtered by kubevirt.io/vm label)
-  const { items: allIPAMClaims } = IPAMClaim.useList({ namespace });
-  const vmIPAMClaims = allIPAMClaims?.filter(
-    (c: InstanceType<typeof IPAMClaim>) => c.getOwnerVMName() === name
-  );
+  // Fetch IPAMClaims for this VM (filtered by kubevirt.io/vm label), only where the CRD exists
+  const ipamAvailable = useIPAMCRDAvailable();
+  const [vmIPAMClaims, setVmIPAMClaims] = useState<InstanceType<typeof IPAMClaim>[]>([]);
 
   // Fetch migrations for this VM to find active migration
   const { items: allMigrations } = VirtualMachineInstanceMigration.useList({ namespace });
@@ -416,7 +416,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
     ...(snapshotEnabled ? [{ id: 'snapshots', label: 'Snapshots', icon: 'mdi:camera' }] : []),
     ...(vmExportEnabled ? [{ id: 'exports', label: 'Exports', icon: 'mdi:export' }] : []),
     { id: 'migrations', label: 'Migrations', icon: 'mdi:swap-horizontal' },
-    { id: 'metrics', label: 'Metrics', icon: 'mdi:chart-line' },
+    ...(metricsDisabled ? [] : [{ id: 'metrics', label: 'Metrics', icon: 'mdi:chart-line' }]),
     { id: 'doctor', label: 'VM Doctor', icon: 'mdi:stethoscope' },
     { id: 'terminal', label: 'Terminal', icon: 'mdi:console' },
     { id: 'vnc', label: 'VNC', icon: 'mdi:monitor' },
@@ -1718,6 +1718,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
                       </SectionBox>
                     );
                   })()}
+                  {name && namespace && <CdromPanel namespace={namespace} name={name} />}
                 </Box>
               ),
             },
@@ -1855,21 +1856,25 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
                 </Box>
               ),
             },
-            {
-              id: 'metrics',
-              section: (
-                <Box id="section-metrics">
-                  <SectionBox title="Metrics">
-                    <VMMetrics
-                      vmName={name || ''}
-                      namespace={namespace || ''}
-                      vmiData={vmiData}
-                      vmItem={item}
-                    />
-                  </SectionBox>
-                </Box>
-              ),
-            },
+            ...(metricsDisabled
+              ? []
+              : [
+                  {
+                    id: 'metrics',
+                    section: (
+                      <Box id="section-metrics">
+                        <SectionBox title="Metrics">
+                          <VMMetrics
+                            vmName={name || ''}
+                            namespace={namespace || ''}
+                            vmiData={vmiData}
+                            vmItem={item}
+                          />
+                        </SectionBox>
+                      </Box>
+                    ),
+                  },
+                ]),
             {
               id: 'headlamp.vm-console',
               section: (
@@ -2022,6 +2027,9 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
         vmName={name || ''}
         namespace={namespace || ''}
       />
+      {ipamAvailable && name && namespace && (
+        <VMIPAMClaimsLoader namespace={namespace} vmName={name} onChange={setVmIPAMClaims} />
+      )}
       {vmItem && (
         <CreateResourceDialog
           open={showEditDialog}
@@ -2031,7 +2039,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           initialResource={vmItem.jsonData}
           editMode
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       {vmItem && showLaunchLikeThis && (
@@ -2042,7 +2050,7 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
           resourceClass={VirtualMachine}
           initialResource={buildLaunchTemplate(vmItem.jsonData)}
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
       <VMDoctorDialog
@@ -2514,4 +2522,21 @@ function MigrationsList({
       ]}
     />
   );
+}
+
+/** Lists this VM's IPAMClaims; only mounted when the IPAMClaim CRD is installed. */
+function VMIPAMClaimsLoader({
+  namespace,
+  vmName,
+  onChange,
+}: {
+  namespace: string;
+  vmName: string;
+  onChange: (claims: InstanceType<typeof IPAMClaim>[]) => void;
+}) {
+  const { items } = IPAMClaim.useList({ namespace });
+  useEffect(() => {
+    onChange((items || []).filter(c => c.getOwnerVMName() === vmName));
+  }, [items, vmName, onChange]);
+  return null;
 }

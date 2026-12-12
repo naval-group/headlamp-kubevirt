@@ -16,6 +16,7 @@ import useVMActions from '../../hooks/useVMActions';
 import { buildLaunchTemplate } from '../../utils/launchTemplate';
 import { getLabelColumns, LabelColumn } from '../../utils/pluginSettings';
 import { safeError } from '../../utils/sanitize';
+import { getGuestMemory } from '../../utils/vmMemory';
 import ConfirmDialog from '../common/ConfirmDialog';
 import CreateButtonWithMode from '../common/CreateButtonWithMode';
 import CreateResourceDialog from '../common/CreateResourceDialog';
@@ -31,7 +32,7 @@ import BulkActionToolbar from './BulkActionToolbar';
 import CloneDialog from './CloneDialog';
 import VirtualMachine from './VirtualMachine';
 import { DEFAULT_VM_ARCHITECTURE } from './vmArchitecture';
-import VMFormWrapper from './VMFormWrapper';
+import VMFormWrapper, { validateVM } from './VMFormWrapper';
 
 function DeleteProtectionBadge({ vm }: { vm: VirtualMachine }) {
   const [liveVM] = VirtualMachine.useGet(vm.getName(), vm.getNamespace());
@@ -259,7 +260,7 @@ const EMPTY_VM = {
             ],
             interfaces: [{ name: 'default', masquerade: {} }],
           },
-          resources: { requests: { memory: '2Gi' } },
+          memory: { guest: '2Gi' },
           cpu: { cores: 2 },
         },
         networks: [{ name: 'default', pod: {} }],
@@ -587,18 +588,11 @@ export default function VirtualMachineList() {
       id: 'memory',
       header: 'Memory',
       accessorFn: (vm: VirtualMachine) => {
-        return (
-          vm.spec?.template?.spec?.domain?.resources?.requests?.memory ||
-          vm.spec?.template?.spec?.domain?.memory?.guest ||
-          '-'
-        );
+        return getGuestMemory(vm.spec?.template?.spec?.domain) || '-';
       },
       Cell: ({ row }: { row: { original: VirtualMachine } }) => {
         const vm = row.original;
-        const mem =
-          vm.spec?.template?.spec?.domain?.resources?.requests?.memory ||
-          vm.spec?.template?.spec?.domain?.memory?.guest ||
-          '-';
+        const mem = getGuestMemory(vm.spec?.template?.spec?.domain) || '-';
         const key = `${vm.getNamespace()}/${vm.getName()}`;
         const m = vmMetrics.get(key);
         const rows = [
@@ -750,7 +744,7 @@ export default function VirtualMachineList() {
         initialResource={EMPTY_VM}
         initialTab={createInitialTab}
         formComponent={VMFormWrapper}
-        validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+        validate={validateVM}
       />
 
       <VMDoctorDialog
@@ -848,7 +842,7 @@ export default function VirtualMachineList() {
           resourceClass={VirtualMachine}
           initialResource={buildLaunchTemplate(launchLikeThisVM.jsonData)}
           formComponent={VMFormWrapper}
-          validate={r => !!(r?.metadata?.name && r?.metadata?.namespace)}
+          validate={validateVM}
         />
       )}
 

@@ -24,6 +24,7 @@ Originally based on the excellent work from [buttahtoast](https://github.com/but
 ## Features
 
 - **Virtual Machines** - Full lifecycle management (create, start, stop, restart, force stop, migrate, pause, clone, snapshot, export, launch more like this, save as template), bulk actions, compare up to 3 VMs, VNC console with send keys, serial terminal with auto-resize, live per-VM metrics, desktop/tablet device auto-detection
+- **CD-ROM** - Add SATA CD-ROM drives and insert, change or eject ISO discs (DataVolumes/PVCs) from the VM details page or the VNC console toolbar, live on running VMs with KubeVirt declarative volume hotplug (`DeclarativeHotplugVolumes`, Beta and on by default from v1.9; the deprecated `HotplugVolumes` gate must not be enabled)
 - **VM Doctor** - Per-VM diagnostic panel with conditions, events, metrics, PromQL querier, guest OS info, VM/pod shell with virsh command reference, logs, YAML, memory dump with Volatility3 forensic analysis, and disk inspector
 - **VM Templates** - Create, manage, and instantiate VirtualMachineTemplates with parameter substitution. One-click "Save as Template" from any VM
 - **Image Catalog** - Built-in OS images and custom entries via ConfigMaps, with hide/show toggle and icon picker. See [Image Catalog docs](docs/image-catalog/README.md)
@@ -408,6 +409,62 @@ spec:
 Compared to the init-container approach, this skips an extra Pod startup step and lets
 the kubelet's image cache serve the plugin directly. Pin a specific version tag (e.g.
 `:0.3.1`) in production rather than `:latest`.
+
+## Cluster-wide Configuration
+
+Settings that must be the same for every user of a cluster are stored in a ConfigMap
+`headlamp-kubevirt-config` in the namespace KubeVirt is installed in (usually `kubevirt`).
+Each cluster has its own ConfigMap, so values can differ per cluster. Users with permission to
+update the ConfigMap can also edit it from **Settings → General Configuration**.
+
+| Key | Description |
+|-----|-------------|
+| `multus.namespaceIsolation` | `"true"` when Multus runs with `namespaceIsolation: true`. The VM network dropdown then lists NADs from the VM's namespace plus the `multus.globalNamespaces`, one request per namespace (so it works for users who cannot list NADs cluster-wide, and Headlamp's allowed namespaces do not hide the global namespaces). Default `"false"`: NADs from all namespaces are listed (or, if the user cannot list them cluster-wide, the VM's namespace plus the global namespaces). |
+| `multus.globalNamespaces` | Comma-separated namespaces whose NADs VMs in any namespace may use: the Multus `globalNamespaces` setting. |
+| `metricsDisabled` | `"true"` hides all plugin metrics on this cluster: the VM metrics section, Overview top consumers, the VM Doctor Metrics and Querier tabs, system health and the metrics endpoint settings. Use it when metrics are provided elsewhere (e.g. Grafana) or not collected. |
+
+The `multus.*` keys mirror the Multus configuration and only change what the form lists; Multus enforces them.
+NADs from another namespace are stored on the VM as `namespace/name`.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: headlamp-kubevirt-config
+  namespace: kubevirt
+data:
+  multus.namespaceIsolation: "true"
+  multus.globalNamespaces: "default,networks"
+```
+
+Users only need `get` on this one ConfigMap:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: headlamp-kubevirt-config-reader
+  namespace: kubevirt
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["headlamp-kubevirt-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: headlamp-kubevirt-config-reader
+  namespace: kubevirt
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: headlamp-kubevirt-config-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:authenticated
+```
 
 ## Development
 

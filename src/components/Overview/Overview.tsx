@@ -17,9 +17,12 @@ import {
 } from '@mui/material';
 import React, { useState } from 'react';
 import { KubeListResponse, PrometheusQueryResult } from '../../types';
+import useMetricsDisabled from '../../utils/metricsDisabled';
 import { useMetricsEndpoint } from '../../utils/metricsEndpoint';
+import { formatBytes } from '../../utils/quantity';
 import { sanitizePromQL } from '../../utils/sanitize';
-import { formatBytes, PvcSizes, pvcSizes, vmStorageTotal } from '../../utils/vmStorage';
+import { totalGuestMemory } from '../../utils/vmMemory';
+import { PvcSizes, pvcSizes, vmStorageTotal } from '../../utils/vmStorage';
 import MetricsEndpointConfig from '../common/MetricsEndpointConfig';
 import VirtualMachineInstanceMigration from '../Migrations/VirtualMachineInstanceMigration';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
@@ -40,6 +43,7 @@ export default function VirtualizationOverview() {
   const [selectedNamespace, setSelectedNamespace] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<string>('30m');
   const metricsEndpoint = useMetricsEndpoint();
+  const metricsDisabled = useMetricsDisabled();
   const [topCpuConsumers, setTopCpuConsumers] = useState<
     Array<{ name: string; value: number; vcpus?: number }>
   >([]);
@@ -80,7 +84,7 @@ export default function VirtualizationOverview() {
   React.useEffect(() => {
     const fetchPrometheusMetrics = async () => {
       try {
-        if (!metricsEndpoint.available || !metricsEndpoint.baseUrl) return;
+        if (metricsDisabled || !metricsEndpoint.available || !metricsEndpoint.baseUrl) return;
 
         const promBaseUrl = metricsEndpoint.baseUrl;
 
@@ -237,7 +241,13 @@ export default function VirtualizationOverview() {
     const interval = setInterval(fetchPrometheusMetrics, 30000); // Refresh every 30s
 
     return () => clearInterval(interval);
-  }, [selectedNamespace, timeRange, metricsEndpoint.available, metricsEndpoint.baseUrl]);
+  }, [
+    selectedNamespace,
+    timeRange,
+    metricsEndpoint.available,
+    metricsEndpoint.baseUrl,
+    metricsDisabled,
+  ]);
 
   const { items: allVms } = VirtualMachine.useList();
   const { items: migrations } = VirtualMachineInstanceMigration.useList();
@@ -347,7 +357,6 @@ export default function VirtualizationOverview() {
     }
 
     let totalCpu = 0;
-    let totalMemory = 0;
 
     vms.forEach(vm => {
       try {
@@ -361,23 +370,6 @@ export default function VirtualizationOverview() {
           const threads = cpu.threads || 1;
           totalCpu += cores * sockets * threads;
         }
-
-        // Memory from domain.memory.guest
-        const memStr = spec?.domain?.memory?.guest;
-        if (memStr) {
-          // Parse memory string (e.g., "2Gi", "512Mi", "4G")
-          const memMatch = memStr.match(/^(\d+(?:\.\d+)?)([KMGT]i?)/);
-          if (memMatch) {
-            const value = parseFloat(memMatch[1]);
-            const unit = memMatch[2];
-            let bytes = value;
-            if (unit === 'K' || unit === 'Ki') bytes *= 1024;
-            else if (unit === 'M' || unit === 'Mi') bytes *= 1024 * 1024;
-            else if (unit === 'G' || unit === 'Gi') bytes *= 1024 * 1024 * 1024;
-            else if (unit === 'T' || unit === 'Ti') bytes *= 1024 * 1024 * 1024 * 1024;
-            totalMemory += bytes;
-          }
-        }
       } catch (e) {
         console.warn('Failed to parse VM resources:', e);
       }
@@ -385,7 +377,8 @@ export default function VirtualizationOverview() {
 
     return {
       cpu: totalCpu,
-      memory: totalMemory,
+      // Same rule as the VM forms: memory.guest, else requests/limits (older VMs); 4G = 4e9 bytes
+      memory: totalGuestMemory(vms.map(vm => vm.jsonData?.spec?.template?.spec?.domain)),
     };
   }, [vms]);
 
@@ -413,29 +406,35 @@ export default function VirtualizationOverview() {
             </Select>
           </FormControl>
 
-          <FormControl size="small" sx={{ minWidth: 150 }}>
-            <Select value={timeRange} onChange={e => setTimeRange(e.target.value)}>
-              <MenuItem value="30m">Last 30 minutes</MenuItem>
-              <MenuItem value="1h">Last hour</MenuItem>
-              <MenuItem value="6h">Last 6 hours</MenuItem>
-              <MenuItem value="12h">Last 12 hours</MenuItem>
-              <MenuItem value="1d">Last day</MenuItem>
-              <MenuItem value="7d">Last 7 days</MenuItem>
-            </Select>
-          </FormControl>
+          {/* The time range only applies to the metrics panels */}
+          {!metricsDisabled && (
+            <FormControl size="small" sx={{ minWidth: 150 }}>
+              <Select value={timeRange} onChange={e => setTimeRange(e.target.value)}>
+                <MenuItem value="30m">Last 30 minutes</MenuItem>
+                <MenuItem value="1h">Last hour</MenuItem>
+                <MenuItem value="6h">Last 6 hours</MenuItem>
+                <MenuItem value="12h">Last 12 hours</MenuItem>
+                <MenuItem value="1d">Last day</MenuItem>
+                <MenuItem value="7d">Last 7 days</MenuItem>
+              </Select>
+            </FormControl>
+          )}
         </Box>
       </Box>
 
       {/* Metrics endpoint configuration */}
-      {stats.total > 0 && !metricsEndpoint.available && !metricsEndpoint.loading && (
-        <Alert severity="info" sx={{ mb: 3, '& .MuiAlert-message': { width: '100%' } }}>
-          <MetricsEndpointConfig compact />
-        </Alert>
-      )}
+      {stats.total > 0 &&
+        !metricsDisabled &&
+        !metricsEndpoint.available &&
+        !metricsEndpoint.loading && (
+          <Alert severity="info" sx={{ mb: 3, '& .MuiAlert-message': { width: '100%' } }}>
+            <MetricsEndpointConfig compact />
+          </Alert>
+        )}
 
       <Grid container spacing={3}>
-        {/* Top Consumers - Full Width */}
-        <Grid item xs={12}>
+        {/* Top Consumers - Full Width (hidden when the cluster's admins disabled metrics) */}
+        <Grid item xs={12} sx={metricsDisabled ? { display: 'none' } : undefined}>
           <Paper sx={{ p: 2, mb: 3 }}>
             <Typography variant="h6" sx={{ mb: 2 }}>
               Top consumers

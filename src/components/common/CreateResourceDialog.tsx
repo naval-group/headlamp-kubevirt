@@ -49,8 +49,11 @@ interface CreateResourceDialogProps {
     editMode?: boolean;
     showErrors?: boolean;
   }) => React.ReactElement;
-  /** Returns true if the resource is valid and can be created */
-  validate?: (resource: KubeResourceBuilder) => boolean;
+  /**
+   * Returns true if the resource is valid and can be created. A string means it is not, and is
+   * shown next to the Save button as the reason.
+   */
+  validate?: (resource: KubeResourceBuilder) => boolean | string;
 }
 
 /** Snackbar text for a failed save, including the API server's reason. */
@@ -88,7 +91,8 @@ export default function CreateResourceDialog({
   const [showDiffOnly, setShowDiffOnly] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const isValid = validate ? validate(resource) : true;
+  const validation = validate ? validate(resource) : true;
+  const isValid = validation === true;
 
   // Always edit the latest version of the resource: the dialog stays mounted between uses, so
   // take a fresh copy of initialResource each time it opens (not just on first mount). A stale
@@ -498,10 +502,13 @@ export default function CreateResourceDialog({
             {showErrors && !isValid && (
               <Chip
                 icon={<Icon icon="mdi:alert-circle-outline" />}
-                label="Some required fields are missing"
+                label={
+                  typeof validation === 'string' ? validation : 'Some required fields are missing'
+                }
                 color="warning"
                 size="small"
                 variant="outlined"
+                sx={{ height: 'auto', py: 0.5, '& .MuiChip-label': { whiteSpace: 'normal' } }}
               />
             )}
             <Button
@@ -664,6 +671,10 @@ export default function CreateResourceDialog({
                 variant="contained"
                 onClick={() => {
                   setReviewOpen(false);
+                  if (validate && !isValid) {
+                    setShowErrors(true);
+                    return;
+                  }
                   handleSave();
                 }}
                 startIcon={<Icon icon="mdi:check" />}
