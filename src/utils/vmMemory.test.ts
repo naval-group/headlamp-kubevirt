@@ -4,25 +4,11 @@ import {
   hugepagesMemoryError,
   memoryLimitError,
   memoryRequestError,
-  quantityToBytes,
   toFormMemory,
+  totalGuestMemory,
   vmMemoryError,
   withGuestMemory,
 } from './vmMemory';
-
-describe('quantityToBytes', () => {
-  it('parses binary, decimal and plain quantities', () => {
-    expect(quantityToBytes('4Gi')).toBe(4 * 2 ** 30);
-    expect(quantityToBytes('4096Mi')).toBe(4 * 2 ** 30);
-    expect(quantityToBytes('4G')).toBe(4e9);
-    expect(quantityToBytes('1024')).toBe(1024);
-  });
-  it('returns null for invalid input', () => {
-    expect(quantityToBytes('')).toBeNull();
-    expect(quantityToBytes('four')).toBeNull();
-    expect(quantityToBytes(undefined)).toBeNull();
-  });
-});
 
 describe('getGuestMemory', () => {
   it('prefers memory.guest over resources', () => {
@@ -195,5 +181,18 @@ describe('vmMemoryError', () => {
         resources: { requests: { memory: '1536Mi' } },
       })
     ).toMatch(/multiple of the hugepage size/);
+  });
+});
+
+describe('totalGuestMemory', () => {
+  it('counts older VMs sized by requests.memory and reads decimal units as decimal', () => {
+    expect(
+      totalGuestMemory([
+        { memory: { guest: '2Gi' } },
+        { resources: { requests: { memory: '1Gi' } } }, // older VM: was counted as 0
+        { memory: { guest: '4G' } }, // 4e9 bytes: was counted as 4 GiB
+        undefined, // e.g. instance type VM without memory in its spec
+      ])
+    ).toBe(3 * 2 ** 30 + 4e9);
   });
 });

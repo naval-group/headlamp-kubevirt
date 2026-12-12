@@ -27,8 +27,9 @@ import { formatDuration } from '../../utils/formatDuration';
 import { useIPAMCRDAvailable } from '../../utils/ipamCrd';
 import { hasFeature } from '../../utils/kubevirtVersion';
 import { buildLaunchTemplate } from '../../utils/launchTemplate';
+import { parseQuantity } from '../../utils/quantity';
 import { safeError } from '../../utils/sanitize';
-import { getGuestMemory, quantityToBytes } from '../../utils/vmMemory';
+import { getGuestMemory } from '../../utils/vmMemory';
 import { shortAccessModes } from '../../utils/volumeDialog';
 import DataVolume from '../BootableVolumes/DataVolume';
 import ConfirmDialog from '../common/ConfirmDialog';
@@ -88,7 +89,7 @@ function getPendingChanges(
   // Memory
   const vmMem = getGuestMemory(vm.spec?.template?.spec?.domain);
   const vmiMem = getGuestMemory(vmi.spec.domain);
-  if (vmMem && vmiMem && quantityToBytes(vmMem) !== quantityToBytes(vmiMem)) {
+  if (vmMem && vmiMem && parseQuantity(vmMem) !== parseQuantity(vmiMem)) {
     changes.push(`Memory: ${vmiMem} → ${vmMem}`);
   }
 
