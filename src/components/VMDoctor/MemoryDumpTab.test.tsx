@@ -29,8 +29,7 @@ import MemoryDumpTab, {
   isOwnAnalysisPod,
   previousDumpAction,
   suggestPVCSize,
-  VOL_QEMU_BOOTSTRAP,
-  VOL_QEMU_LAYER,
+  VOL_QEMU_CHECK,
   volQemuState,
   waitForDeletion,
 } from './MemoryDumpTab';
@@ -446,7 +445,7 @@ describe('previousDumpAction', () => {
 });
 
 describe('vol-qemu', () => {
-  it('the analysis container installs vol-qemu only from the pinned layer, then idles', () => {
+  it('the analysis container only reports whether the image has vol-qemu, then idles', () => {
     const pod = buildAnalysisPod({
       podName: 'p',
       namespace: NS,
@@ -455,18 +454,16 @@ describe('vol-qemu', () => {
       forensic: defaultForensicSettings,
     }) as any;
     const c = pod.spec.containers[0];
-    expect(c.command).toEqual(['sh', '-c', VOL_QEMU_BOOTSTRAP]);
-    expect(VOL_QEMU_BOOTSTRAP).toContain(`D = "${VOL_QEMU_LAYER}"`);
-    expect(VOL_QEMU_BOOTSTRAP).toContain('hashlib.sha256(b).hexdigest() != D');
-    expect(VOL_QEMU_BOOTSTRAP).toMatch(/exec sleep infinity$/);
-    expect(VOL_QEMU_LAYER).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(c.command).toEqual(['sh', '-c', VOL_QEMU_CHECK]);
+    // Nothing is downloaded into the pod: vol-qemu must come with the image
+    expect(VOL_QEMU_CHECK).not.toMatch(/https?:|urllib|curl|wget/);
+    expect(VOL_QEMU_CHECK).toMatch(/exec sleep infinity$/);
   });
 
   it('reads the start script status from the log', () => {
     expect(volQemuState('')).toBeNull();
     expect(volQemuState('vol-qemu: in image\n')).toBe('image');
-    expect(volQemuState('vol-qemu: downloaded sha256:abc\n')).toBe('downloaded');
-    expect(volQemuState('vol-qemu: download failed: timeout\nvol-qemu: missing\n')).toBe('missing');
+    expect(volQemuState('vol-qemu: missing\n')).toBe('missing');
   });
 });
 

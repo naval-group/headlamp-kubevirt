@@ -896,7 +896,7 @@ export default function KubeVirtSettings() {
                           error={!!toolboxErr}
                           helperText={
                             toolboxErr ||
-                            'Container image with Volatility3. If it has no vol-qemu, the analysis pod downloads it (pinned) from ghcr.io/genesary/kernel-isf-oci:tools'
+                            'Container image with Volatility3 and vol-qemu (vol-qemu is in ghcr.io/genesary/kernel-isf-oci:tools)'
                           }
                           sx={{ mb: 2 }}
                         />

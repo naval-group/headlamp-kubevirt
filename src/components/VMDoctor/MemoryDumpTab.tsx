@@ -86,42 +86,19 @@ export function previousDumpAction(
 
 /**
  * vol-qemu makes Volatility3 read KubeVirt's QEMU ELF dumps (plain `vol` cannot: it does not take
- * the page tables from QEMU's CPU notes). It is published on its own, not in the default toolbox
- * image, as one layer of ghcr.io/genesary/kernel-isf-oci:tools. The analysis pod downloads that
- * layer when the image has no vol-qemu, pinned to this digest so no other content can be installed.
+ * the page tables from QEMU's CPU notes). It must come with the toolbox image: the plugin does not
+ * download anything into the analysis pod (clusters may have no internet access, and a download
+ * would bypass registry mirrors, pull secrets and image admission policies).
  */
-export const VOL_QEMU_LAYER =
-  'sha256:f414cbc6722f50e1bf3ea3479138db8960e023c50292e2c14ac21211e808b380';
-/** Where the analysis pod puts a downloaded vol-qemu (on the writable /tmp emptyDir). */
-export const VOL_QEMU_DIR = '/tmp/bin';
-/** Toolbox image recipe shown when vol-qemu is neither in the image nor downloadable. */
+/** Toolbox image recipe shown when the image has no vol-qemu. */
 export const VOL_QEMU_DOCKERFILE = `FROM sk4la/volatility3:2.26
 COPY --from=ghcr.io/genesary/kernel-isf-oci:tools /vol-qemu /usr/local/bin/vol-qemu`;
 
 /**
- * Analysis container start script: use vol-qemu from the image, else download the pinned layer
- * (Python stdlib only), then idle. It logs one "vol-qemu: ..." line that the tab reads.
+ * Analysis container start script: report whether the image has vol-qemu, then idle. It logs one
+ * "vol-qemu: ..." line that the tab reads.
  */
-export const VOL_QEMU_BOOTSTRAP = `if command -v vol-qemu >/dev/null 2>&1; then echo "vol-qemu: in image"; else python3 - <<'PY' || echo "vol-qemu: missing"
-import hashlib, io, json, os, sys, tarfile, urllib.request as u
-R, REPO = "https://ghcr.io", "genesary/kernel-isf-oci"
-D = "${VOL_QEMU_LAYER}"
-try:
-    t = json.load(u.urlopen(f"{R}/token?scope=repository:{REPO}:pull", timeout=20))["token"]
-    b = u.urlopen(u.Request(f"{R}/v2/{REPO}/blobs/{D}", headers={"Authorization": "Bearer " + t}), timeout=60).read()
-    if "sha256:" + hashlib.sha256(b).hexdigest() != D:
-        raise ValueError("digest mismatch")
-    data = tarfile.open(fileobj=io.BytesIO(b)).extractfile("vol-qemu").read()
-    os.makedirs("${VOL_QEMU_DIR}", exist_ok=True)
-    with open("${VOL_QEMU_DIR}/vol-qemu", "wb") as f:
-        f.write(data)
-    os.chmod("${VOL_QEMU_DIR}/vol-qemu", 0o755)
-    print("vol-qemu: downloaded " + D)
-except Exception as e:
-    print(f"vol-qemu: download failed: {e}")
-    sys.exit(1)
-PY
-fi
+export const VOL_QEMU_CHECK = `if command -v vol-qemu >/dev/null 2>&1; then echo "vol-qemu: in image"; else echo "vol-qemu: missing"; fi
 exec sleep infinity`;
 
 /**
@@ -136,9 +113,8 @@ export function hugepagesPageSize(domain: unknown): string {
 }
 
 /** vol-qemu state from the analysis container's log: null until the start script has reported. */
-export function volQemuState(log: string): 'image' | 'downloaded' | 'missing' | null {
+export function volQemuState(log: string): 'image' | 'missing' | null {
   if (/^vol-qemu: missing/m.test(log)) return 'missing';
-  if (/^vol-qemu: downloaded/m.test(log)) return 'downloaded';
   if (/^vol-qemu: in image/m.test(log)) return 'image';
   return null;
 }
@@ -627,7 +603,7 @@ export function buildAnalysisPod({
           name: 'vol3',
           image: forensic.toolboxImage,
           imagePullPolicy: forensic.toolboxImage.startsWith('localhost') ? 'Never' : 'IfNotPresent',
-          command: ['sh', '-c', VOL_QEMU_BOOTSTRAP],
+          command: ['sh', '-c', VOL_QEMU_CHECK],
           volumeMounts,
           securityContext: containerSecurityContext,
           env: [
@@ -718,7 +694,7 @@ export default function MemoryDumpTab({
 
   // Analysis pod state
   const [analysisPodName, setAnalysisPodName] = useState<string | null>(null);
-  const [volQemu, setVolQemu] = useState<'image' | 'downloaded' | 'missing' | null>(null);
+  const [volQemu, setVolQemu] = useState<'image' | 'missing' | null>(null);
   const [analysisPodContainer, setAnalysisPodContainer] = useState<string>('vol3');
   const [analysisPodStatus, setAnalysisPodStatus] = useState<
     'none' | 'creating' | 'waiting' | 'running' | 'failed' | 'deleting'
@@ -1524,8 +1500,8 @@ export default function MemoryDumpTab({
       } catch {
         // log not readable yet: try again
       }
-      // The download can take up to ~80s (token + blob timeouts)
-      if (!cancelled && ++tries < 40) timer = setTimeout(check, 3000);
+      // The line appears as soon as the container starts
+      if (!cancelled && ++tries < 20) timer = setTimeout(check, 3000);
     };
     let timer: ReturnType<typeof setTimeout> = setTimeout(check, 1000);
     return () => {
@@ -2116,9 +2092,8 @@ export default function MemoryDumpTab({
             {analysisPodStatus === 'running' && volQemu === 'missing' && (
               <Alert severity="warning" sx={{ flexShrink: 0 }}>
                 <Typography variant="body2" sx={{ mb: 0.5 }}>
-                  The toolbox image has no <code>vol-qemu</code>, and the pod could not download it
-                  (no internet access from the pod?). KubeVirt memory dumps need it: plain{' '}
-                  <code>vol</code> cannot read them, so the commands below will fail. Build a
+                  The toolbox image has no <code>vol-qemu</code>. KubeVirt memory dumps need it:
+                  plain <code>vol</code> cannot read them, so the commands below will fail. Build a
                   toolbox image with it and set it as the Toolbox Image in the plugin Settings:
                 </Typography>
                 <Box
@@ -2305,7 +2280,6 @@ export default function MemoryDumpTab({
                       namespace={namespace}
                       container={analysisPodContainer}
                       connectMessage="Connecting to Volatility3 analysis pod... Dump is at /dump/"
-                      shellInit={`export PATH=${VOL_QEMU_DIR}:$PATH`}
                       hideToolbar
                       onStatusChange={setTerminalStatus}
                     />
