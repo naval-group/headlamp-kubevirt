@@ -39,6 +39,7 @@ import {
 import { useSnackbar } from 'notistack';
 import React, { useState } from 'react';
 import useFeatureGate from '../../hooks/useFeatureGate';
+import useNetworkBindingPlugins from '../../hooks/useNetworkBindingPlugins';
 import KubeVirt from '../../kubevirt/KubeVirt';
 import { DVTStorageSpec } from '../../types';
 import {
@@ -98,10 +99,15 @@ import {
   withGuestMemory,
 } from '../../utils/vmMemory';
 import {
+  bindingFromSelectValue,
+  bindingPluginOptions,
+  bindingSelectValue,
   buildInterfacesAndNetworks,
   duplicateInterfaceNames,
   NetworkInterface,
   nextInterfaceName,
+  PLUGIN_PREFIX,
+  pluginLabel,
   readInterfaces,
 } from '../../utils/vmNetworks';
 import DataSource from '../BootableVolumes/DataSource';
@@ -842,8 +848,9 @@ export default function VMFormFull({
   // The mode is read from the data once, when the form opens, and then only changed by the Mode
   // radio: guessing it from the data on every change would flip the editor while the user edits
   // (e.g. clearing the Ignition text, or moving cloud-init user data to a Secret).
-  const [chosenUserDataMode, setChosenUserDataMode] = useState<'cloudInit' | 'ignition'>(
-    userDataVolume?.mode ?? 'cloudInit'
+  // 'none': the VM has no user-data volume (e.g. Windows installed from an ISO)
+  const [chosenUserDataMode, setChosenUserDataMode] = useState<'none' | 'cloudInit' | 'ignition'>(
+    userDataVolume?.mode ?? 'none'
   );
   // Read it again when the user-data volume is replaced from outside the form (the dialog
   // reopened after a save, a template loaded by the wizard, the YAML editor), but not after the
@@ -924,7 +931,10 @@ export default function VMFormFull({
   // A user-data volume replaced from outside the form: read its mode and data types again
   if (userDataVolume?.volume !== modeReadFor) {
     setModeReadFor(userDataVolume?.volume);
-    if (userDataVolume && !ownUserDataVolumes.current.has(userDataVolume.volume)) {
+    if (!userDataVolume) {
+      // The volume is gone (removed with "None", or by the YAML editor): nothing to edit
+      setChosenUserDataMode('none');
+    } else if (!ownUserDataVolumes.current.has(userDataVolume.volume)) {
       setChosenUserDataMode(userDataVolume.mode);
       resetDataTypes(userDataVolume.volume[userDataVolume.key]);
     }
@@ -1064,6 +1074,7 @@ export default function VMFormFull({
   const vsockEnabled = useFeatureGate('VSOCK');
   const downwardMetricsEnabled = useFeatureGate('DownwardMetrics');
   const passtBindingEnabled = useFeatureGate('PasstBinding');
+  const registeredBindingPlugins = useNetworkBindingPlugins();
   const containerPathEnabled = useFeatureGate('ContainerPathVolumes');
 
   // Get selected boot source
@@ -2754,10 +2765,38 @@ export default function VMFormFull({
     });
   };
 
-  const handleUserDataModeChange = (mode: 'cloudInit' | 'ignition') => {
+  const handleUserDataModeChange = (mode: 'none' | 'cloudInit' | 'ignition') => {
     setChosenUserDataMode(mode);
     const volumes = resource.spec?.template?.spec?.volumes || [];
     const current = findUserDataVolume(volumes);
+    if (mode === 'none') {
+      // Remove the user-data volume and its disk (a Secret it refers to is left alone)
+      resetDataTypes(undefined);
+      if (!current) return;
+      const volumeName = current.volume.name;
+      const disks = resource.spec?.template?.spec?.domain?.devices?.disks || [];
+      onChange({
+        ...resource,
+        spec: {
+          ...resource.spec,
+          template: {
+            ...resource.spec?.template,
+            spec: {
+              ...resource.spec?.template?.spec,
+              volumes: volumes.filter((_: KubeResourceBuilder, i: number) => i !== current.index),
+              domain: {
+                ...resource.spec?.template?.spec?.domain,
+                devices: {
+                  ...resource.spec?.template?.spec?.domain?.devices,
+                  disks: disks.filter((d: KubeResourceBuilder) => d.name !== volumeName),
+                },
+              },
+            },
+          },
+        },
+      });
+      return;
+    }
     // User data in a Secret cannot be converted or inspected: keep it and only change the editor
     // (a ConfigDrive can carry either kind)
     const currentSource = current?.volume[current.key];
@@ -3596,6 +3635,43 @@ export default function VMFormFull({
                     <MenuItem value="Gi">GiB</MenuItem>
                   </Select>
                 </Box>
+                {/* Hugepages */}
+                <FormControl fullWidth sx={{ mt: 2 }}>
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ mb: 0.5, display: 'block' }}
+                  >
+                    Hugepages (optional) — required for OVS-DPDK / vhost-user interfaces
+                  </Typography>
+                  <Select
+                    size="small"
+                    value={hugepages}
+                    onChange={e => handleHugepagesChange(e.target.value)}
+                    displayEmpty
+                  >
+                    <MenuItem value="">None (default 4Ki pages)</MenuItem>
+                    <MenuItem value="2Mi">
+                      2Mi — standard hugepages, good for most workloads
+                    </MenuItem>
+                    <MenuItem value="1Gi">
+                      1Gi — large hugepages, best for memory-intensive VMs
+                    </MenuItem>
+                  </Select>
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ mt: 0.5, display: 'block' }}
+                  >
+                    Pre-allocates large memory pages for the VM — reduces TLB misses and improves
+                    performance. Requires hugepages to be configured on the host nodes.
+                  </Typography>
+                  {memoryHugepagesError && (
+                    <Typography variant="caption" color="error" sx={{ mt: 0.5, display: 'block' }}>
+                      {memoryHugepagesError}
+                    </Typography>
+                  )}
+                </FormControl>
               </Grid>
             </Grid>
           )}
@@ -3614,6 +3690,14 @@ export default function VMFormFull({
           </Box>
         </AccordionSummary>
         <AccordionDetails>
+          {resourceMode === 'custom' &&
+            !hugepages &&
+            currentNetworkInterfaces.some(iface => iface.binding === 'plugin') && (
+              <Alert severity="info" sx={{ mb: 2 }}>
+                Binding plugins that use vhost-user (such as OVS-DPDK) need hugepages-backed memory.
+                Set Hugepages under Resources, or the VM will not start.
+              </Alert>
+            )}
           {currentNetworkInterfaces.map((iface, index) => (
             <Card key={index} sx={{ mb: 2, p: 2 }}>
               <Grid container spacing={2}>
@@ -3679,15 +3763,13 @@ export default function VMFormFull({
                   </Typography>
                   <FormControl fullWidth size="small">
                     <Select
-                      value={iface.binding || 'masquerade'}
-                      onChange={e => {
-                        const binding = e.target.value as NetworkInterface['binding'];
-                        // 'other' is the VM's own binding (e.g. a binding plugin): keep it as is
-                        updateNetworkInterface(index, {
-                          binding,
-                          bindingLabel: binding === 'other' ? iface.bindingLabel : binding,
-                        });
-                      }}
+                      value={bindingSelectValue(iface) || 'masquerade'}
+                      onChange={e =>
+                        updateNetworkInterface(
+                          index,
+                          bindingFromSelectValue(String(e.target.value), iface)
+                        )
+                      }
                     >
                       {iface.binding === 'other' && (
                         <MenuItem key="other" value="other">
@@ -3710,6 +3792,12 @@ export default function VMFormFull({
                               Bridge
                             </MenuItem>,
                           ]}
+                      {/* Network binding plugins registered in the KubeVirt CR (e.g. OVS-DPDK) */}
+                      {bindingPluginOptions(registeredBindingPlugins, iface).map(name => (
+                        <MenuItem key={`plugin-${name}`} value={`${PLUGIN_PREFIX}${name}`}>
+                          {pluginLabel(name)}
+                        </MenuItem>
+                      ))}
                     </Select>
                   </FormControl>
                 </Grid>
@@ -3818,40 +3906,42 @@ export default function VMFormFull({
               </TableRow>
             </TableHead>
             <TableBody>
-              {/* CloudInit Disk (readonly) */}
-              <TableRow>
-                <TableCell>
-                  <Typography variant="body2">
-                    {userDataVolume?.volume.name || DEFAULT_USER_DATA_VOLUME}
-                  </Typography>
-                </TableCell>
-                <TableCell>
-                  <Typography variant="body2" color="text.secondary">
-                    Other
-                  </Typography>
-                </TableCell>
-                <TableCell>
-                  <Typography variant="body2" color="text.secondary">
-                    -
-                  </Typography>
-                </TableCell>
-                <TableCell>
-                  <Typography variant="body2">Disk</Typography>
-                </TableCell>
-                <TableCell>
-                  <Typography variant="body2">virtio</Typography>
-                </TableCell>
-                <TableCell>
-                  <Typography variant="body2" color="text.secondary">
-                    -
-                  </Typography>
-                </TableCell>
-                <TableCell align="right">
-                  <IconButton size="small" disabled>
-                    <Icon icon="mdi:dots-vertical" />
-                  </IconButton>
-                </TableCell>
-              </TableRow>
+              {/* User-data disk (read-only), when the VM has one */}
+              {userDataVolume && (
+                <TableRow>
+                  <TableCell>
+                    <Typography variant="body2">
+                      {userDataVolume?.volume.name || DEFAULT_USER_DATA_VOLUME}
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary">
+                      Other
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary">
+                      -
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2">Disk</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2">virtio</Typography>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" color="text.secondary">
+                      -
+                    </Typography>
+                  </TableCell>
+                  <TableCell align="right">
+                    <IconButton size="small" disabled>
+                      <Icon icon="mdi:dots-vertical" />
+                    </IconButton>
+                  </TableCell>
+                </TableRow>
+              )}
 
               {/* Root Disk (bootable) — shown when any boot DVT exists */}
               {bootDvt && !editMode && (
@@ -5939,8 +6029,19 @@ export default function VMFormFull({
               <RadioGroup
                 row
                 value={userDataMode}
-                onChange={e => handleUserDataModeChange(e.target.value as 'cloudInit' | 'ignition')}
+                onChange={e =>
+                  handleUserDataModeChange(e.target.value as 'none' | 'cloudInit' | 'ignition')
+                }
               >
+                <FormControlLabel
+                  value="none"
+                  control={<Radio />}
+                  label={
+                    <>
+                      None <InfoTooltip text={TOOLTIPS.userDataNone} />
+                    </>
+                  }
+                />
                 <FormControlLabel
                   value="cloudInit"
                   control={<Radio />}
@@ -5966,6 +6067,12 @@ export default function VMFormFull({
               </RadioGroup>
             </FormControl>
 
+            {userDataMode === 'none' && sshKey && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                The SSH key is passed to the guest with cloud-init (NoCloud). Choose Cloud-Init, or
+                remove the SSH key: KubeVirt rejects a NoCloud SSH key without a cloud-init disk.
+              </Alert>
+            )}
             {userDataMode === 'cloudInit' && (
               <>
                 {/* Cloud-Init User Data */}
@@ -6218,42 +6325,6 @@ export default function VMFormFull({
                 Windows 11, BitLocker, and measured boot. State survives reboots and migrations.
               </Typography>
             </Box>
-
-            {/* Hugepages */}
-            <FormControl fullWidth sx={{ mb: 2 }}>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ mb: 0.5, display: 'block' }}
-              >
-                Hugepages (optional)
-              </Typography>
-              <Select
-                size="small"
-                value={hugepages}
-                onChange={e => handleHugepagesChange(e.target.value)}
-                displayEmpty
-              >
-                <MenuItem value="">None (default 4Ki pages)</MenuItem>
-                <MenuItem value="2Mi">2Mi — standard hugepages, good for most workloads</MenuItem>
-                <MenuItem value="1Gi">
-                  1Gi — large hugepages, best for memory-intensive VMs
-                </MenuItem>
-              </Select>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ mt: 0.5, display: 'block' }}
-              >
-                Pre-allocates large memory pages for the VM — reduces TLB misses and improves
-                performance. Requires hugepages to be configured on the host nodes.
-              </Typography>
-              {memoryHugepagesError && (
-                <Typography variant="caption" color="error" sx={{ mt: 0.5, display: 'block' }}>
-                  {memoryHugepagesError}
-                </Typography>
-              )}
-            </FormControl>
           </Box>
 
           {/* ── Performance ── */}

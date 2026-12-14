@@ -189,7 +189,7 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
     expect(secret.checked).toBe(true);
   });
 
-  it('typing user data on a VM without a user-data volume also adds its disk', () => {
+  it('choosing Cloud-Init on a VM without user data adds the volume and its disk', () => {
     const latest: { current: Record<string, any> | null } = { current: null }; // eslint-disable-line @typescript-eslint/no-explicit-any
     const vm = vmWithConfigDrive({});
     vm.spec.template.spec.volumes = [];
@@ -209,6 +209,10 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
       );
     }
     render(<Tracked />);
+    // A VM without user data opens in None mode: the user picks Cloud-Init first
+    fireEvent.click(
+      document.querySelector('input[type="radio"][value="cloudInit"]') as HTMLElement
+    );
     fireEvent.change(screen.getAllByPlaceholderText(/cloud-config/i)[0], {
       target: { value: '#cloud-config\nhostname: a\n' },
     });
@@ -217,5 +221,57 @@ describe('VMFormFull user data', { timeout: 15000 }, () => {
       { name: 'cloudinitdisk', cloudInitNoCloud: { userData: '#cloud-config\nhostname: a\n' } },
     ]);
     expect(spec.domain.devices.disks).toEqual([{ name: 'cloudinitdisk', disk: { bus: 'virtio' } }]);
+  });
+
+  it('opens a VM without user data in None mode, without a user-data disk row', () => {
+    const vm = vmWithConfigDrive({});
+    vm.spec.template.spec.volumes = [];
+    vm.spec.template.spec.domain.devices.disks = [];
+    render(<VMFormFull resource={vm} onChange={() => {}} editMode />);
+    expect(modeChecked('none')).toBe(true);
+    expect(screen.queryByText('cloudinitdisk')).not.toBeInTheDocument();
+    expect(screen.queryAllByPlaceholderText(/cloud-config/i)).toHaveLength(0);
+  });
+
+  it('choosing None removes the user-data volume and its disk, and keeps other disks', () => {
+    const latest: { current: Record<string, any> | null } = { current: null }; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const vm = vmWithConfigDrive({ userData: '#cloud-config\n' });
+    vm.spec.template.spec.volumes = [
+      { name: 'root', dataVolume: { name: 'vm-a-root' } } as any, // eslint-disable-line @typescript-eslint/no-explicit-any
+      { name: 'cd', cloudInitNoCloud: { userData: '#cloud-config\n' } } as any, // eslint-disable-line @typescript-eslint/no-explicit-any
+    ];
+    vm.spec.template.spec.domain.devices.disks = [
+      { name: 'root', disk: { bus: 'virtio' } },
+      { name: 'cd', disk: { bus: 'virtio' } },
+    ];
+    function Tracked() {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const [resource, setResource] = useState<any>(vm);
+      return (
+        <VMFormFull
+          resource={resource}
+          onChange={r => {
+            latest.current = r;
+            setResource(r);
+          }}
+          editMode
+        />
+      );
+    }
+    render(<Tracked />);
+    expect(modeChecked('cloudInit')).toBe(true);
+    fireEvent.click(document.querySelector('input[type="radio"][value="none"]') as HTMLElement);
+    const spec = latest.current?.spec.template.spec;
+    expect(spec.volumes).toEqual([{ name: 'root', dataVolume: { name: 'vm-a-root' } }]);
+    expect(spec.domain.devices.disks).toEqual([{ name: 'root', disk: { bus: 'virtio' } }]);
+    expect(modeChecked('none')).toBe(true);
+
+    // Choosing Cloud-Init again adds a fresh volume and disk
+    fireEvent.click(
+      document.querySelector('input[type="radio"][value="cloudInit"]') as HTMLElement
+    );
+    const again = latest.current?.spec.template.spec;
+    expect(again.volumes.some((v: any) => v.cloudInitNoCloud)).toBe(true); // eslint-disable-line @typescript-eslint/no-explicit-any
+    expect(modeChecked('cloudInit')).toBe(true);
   });
 });

@@ -17,6 +17,7 @@ vi.mock('../NetworkAttachmentDefinitions/NetworkAttachmentDefinition', () => ({
   default: { useList: () => ({ items: [] }) },
 }));
 vi.mock('../../hooks/useFeatureGate', () => ({ default: () => false }));
+vi.mock('../../hooks/useNetworkBindingPlugins', () => ({ default: () => ['ovs'] }));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Resource = Record<string, any>;
@@ -106,5 +107,25 @@ describe('VMFormFull network interfaces', { timeout: 15000 }, () => {
   it('shows the binding plugin by name', () => {
     renderForm(applianceVM());
     expect(screen.getAllByText('ovs (binding plugin)').length).toBe(3);
+  });
+
+  it('a NIC can be switched to a binding plugin registered in KubeVirt', () => {
+    const vm = applianceVM();
+    vm.spec.template.spec.domain.devices.interfaces = [
+      { name: 'nic0', bridge: {}, model: 'virtio' },
+    ];
+    vm.spec.template.spec.networks = [{ name: 'nic0', multus: { networkName: 'networks/net-a' } }];
+    const latest = renderForm(vm);
+    // No hint while no NIC uses a plugin
+    expect(screen.queryByText(/need hugepages-backed memory/)).not.toBeInTheDocument();
+
+    fireEvent.mouseDown(screen.getByText('Bridge'));
+    fireEvent.click(screen.getByRole('option', { name: 'ovs (binding plugin)' }));
+
+    expect(latest.current.spec.template.spec.domain.devices.interfaces).toEqual([
+      { name: 'nic0', model: 'virtio', binding: { name: 'ovs' } },
+    ]);
+    // The VM has no hugepages: the form says they are needed
+    expect(screen.getByText(/need hugepages-backed memory/)).toBeInTheDocument();
   });
 });

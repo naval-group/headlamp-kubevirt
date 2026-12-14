@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bindingFromSelectValue,
+  bindingPluginOptions,
+  bindingSelectValue,
   buildInterfacesAndNetworks,
   detectBinding,
   duplicateInterfaceNames,
@@ -40,8 +43,9 @@ describe('detectBinding', () => {
     expect(detectBinding({ bridge: {} }).binding).toBe('bridge');
     expect(detectBinding({ passtBinding: {} }).binding).toBe('passt');
     expect(detectBinding({ binding: { name: 'ovs' } })).toEqual({
-      binding: 'other',
+      binding: 'plugin',
       label: 'ovs (binding plugin)',
+      pluginName: 'ovs',
     });
     expect(detectBinding({ sriov: {} })).toEqual({ binding: 'other', label: 'sriov' });
   });
@@ -55,7 +59,8 @@ describe('readInterfaces', () => {
       ['nic1', 'networks/trunk-b'],
       ['mgmt', 'networks/mgmt'],
     ]);
-    expect(entries[0].binding).toBe('other');
+    expect(entries[0].binding).toBe('plugin');
+    expect(entries[0].pluginName).toBe('ovs');
     expect(entries[0].bindingLabel).toBe('ovs (binding plugin)');
   });
 });
@@ -209,6 +214,91 @@ describe('switching to bridge', () => {
     // Unchanged binding keeps the ports
     expect(buildInterfacesAndNetworks(readInterfaces(spec), spec).interfaces[0].ports).toEqual([
       { port: 22 },
+    ]);
+  });
+});
+
+describe('binding plugins', () => {
+  const nadSpec = (iface: Record<string, unknown>) => ({
+    domain: { devices: { interfaces: [{ name: 'nic0', model: 'virtio', ...iface }] } },
+    networks: [{ name: 'nic0', multus: { networkName: 'networks/mgmt' } }],
+  });
+
+  it('a new NIC can use a binding plugin', () => {
+    const entry: NetworkInterface = {
+      name: 'nic0',
+      type: 'nad',
+      nadName: 'networks/mgmt',
+      ...bindingFromSelectValue('plugin:ovs', {
+        binding: 'bridge',
+        bindingLabel: 'bridge',
+      }),
+    };
+    expect(entry.binding).toBe('plugin');
+    const { interfaces, networks } = buildInterfacesAndNetworks([entry], undefined);
+    expect(interfaces).toEqual([{ name: 'nic0', model: 'virtio', binding: { name: 'ovs' } }]);
+    expect(networks).toEqual([{ name: 'nic0', multus: { networkName: 'networks/mgmt' } }]);
+  });
+
+  it('switching a bridge NIC to a plugin removes the bridge binding and keeps other fields', () => {
+    const spec = nadSpec({ bridge: {}, macAddress: '02:00:00:00:00:09', bootOrder: 1 });
+    const read = readInterfaces(spec);
+    read[0] = { ...read[0], ...bindingFromSelectValue('plugin:ovs', read[0]) };
+    expect(buildInterfacesAndNetworks(read, spec).interfaces).toEqual([
+      {
+        name: 'nic0',
+        model: 'virtio',
+        macAddress: '02:00:00:00:00:09',
+        bootOrder: 1,
+        binding: { name: 'ovs' },
+      },
+    ]);
+  });
+
+  it('switching from one plugin to another, and back to bridge', () => {
+    const spec = nadSpec({ binding: { name: 'ovs' } });
+    const read = readInterfaces(spec);
+    const toVhost = { ...read[0], ...bindingFromSelectValue('plugin:vhostuser', read[0]) };
+    expect(buildInterfacesAndNetworks([toVhost], spec).interfaces[0].binding).toEqual({
+      name: 'vhostuser',
+    });
+    const toBridge = { ...read[0], ...bindingFromSelectValue('bridge', read[0]) };
+    const built = buildInterfacesAndNetworks([toBridge], spec).interfaces[0];
+    expect(built.bridge).toEqual({});
+    expect(built.binding).toBeUndefined();
+  });
+
+  it('keeps a plugin binding untouched when only the MAC changes', () => {
+    const spec = nadSpec({ binding: { name: 'ovs' } });
+    const read = readInterfaces(spec);
+    read[0] = { ...read[0], macAddress: '02:00:00:00:00:0a' };
+    expect(buildInterfacesAndNetworks(read, spec).interfaces[0]).toEqual({
+      name: 'nic0',
+      model: 'virtio',
+      binding: { name: 'ovs' },
+      macAddress: '02:00:00:00:00:0a',
+    });
+  });
+
+  it('select values round-trip, and other bindings are kept as they are', () => {
+    expect(bindingSelectValue({ binding: 'plugin', pluginName: 'ovs' })).toBe('plugin:ovs');
+    expect(bindingSelectValue({ binding: 'bridge' })).toBe('bridge');
+    const sriov = { binding: 'other' as const, bindingLabel: 'sriov' };
+    expect(bindingFromSelectValue('other', sriov)).toEqual(sriov);
+    expect(bindingFromSelectValue('masquerade', sriov)).toEqual({
+      binding: 'masquerade',
+      bindingLabel: 'masquerade',
+      pluginName: undefined,
+    });
+  });
+
+  it('offers the registered plugins plus the NIC own plugin', () => {
+    expect(bindingPluginOptions(['vhostuser', 'ovs'], { binding: 'bridge' })).toEqual([
+      'ovs',
+      'vhostuser',
+    ]);
+    expect(bindingPluginOptions([], { binding: 'plugin', pluginName: 'custom' })).toEqual([
+      'custom',
     ]);
   });
 });
