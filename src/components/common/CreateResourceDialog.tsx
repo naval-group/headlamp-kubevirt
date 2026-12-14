@@ -64,6 +64,10 @@ export function saveErrorMessage(error: unknown, editMode: boolean): string {
     return 'Failed to update resource: it was changed by someone else since this dialog was opened. Close and reopen the dialog to load the latest version, then make your change again.';
   }
   const message = (error as Error)?.message;
+  // CDI rejects any change to an existing DataVolume's spec, with a terse webhook message
+  if (editMode && message && /Cannot update DataVolume Spec/i.test(message)) {
+    return 'Failed to update resource: CDI does not allow changing a DataVolume once it exists (only labels and annotations). To grow the disk, use Expand on the DataVolume page, which grows its PVC.';
+  }
   return message ? `Failed to ${action} resource: ${message}` : `Failed to ${action} resource.`;
 }
 

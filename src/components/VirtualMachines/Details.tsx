@@ -21,6 +21,7 @@ import { useSnackbar } from 'notistack';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import useFeatureGate from '../../hooks/useFeatureGate';
+import usePvcSizes, { pvcKey } from '../../hooks/usePvcSizes';
 import useVMActions from '../../hooks/useVMActions';
 import { VMIData, VMIStatusNetworkInterface, VMIVolumeStatus } from '../../types';
 import { formatDuration } from '../../utils/formatDuration';
@@ -33,6 +34,7 @@ import { safeError } from '../../utils/sanitize';
 import { getGuestMemory } from '../../utils/vmMemory';
 import { shortAccessModes } from '../../utils/volumeDialog';
 import DataVolume from '../BootableVolumes/DataVolume';
+import PvcSizeText from '../BootableVolumes/PvcSizeText';
 import ConfirmDialog from '../common/ConfirmDialog';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import CreateResourceDialog from '../common/CreateResourceDialog';
@@ -304,6 +306,8 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
 
   // Fetch DataVolumes owned by this VM for provisioning status
   const [dvItems] = DataVolume.useList({ namespace });
+  // A DataVolume keeps the size it was created with: the current size is its PVC's
+  const pvcSizes = usePvcSizes(namespace ? [namespace] : []);
   const vmDvtNames = (vmItem?.jsonData?.spec?.dataVolumeTemplates || []).map(
     (dvt: { metadata?: { name?: string } }) => dvt.metadata?.name
   );
@@ -936,7 +940,12 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
                             },
                             {
                               label: 'Size',
-                              getter: (dv: InstanceType<typeof DataVolume>) => dv.getSize(),
+                              getter: (dv: InstanceType<typeof DataVolume>) => (
+                                <PvcSizeText
+                                  dvSize={dv.getSize()}
+                                  pvc={pvcSizes.get(pvcKey(dv.getNamespace(), dv.getName()))}
+                                />
+                              ),
                             },
                             {
                               label: 'Phase',

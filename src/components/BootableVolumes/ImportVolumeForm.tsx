@@ -260,6 +260,13 @@ export default function ImportVolumeForm({
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      {editMode && (
+        <Alert severity="info">
+          CDI does not allow changing a DataVolume once it exists: only its labels and annotations
+          can be edited. To grow the disk, use Expand on the DataVolume page (or Expand disk in the
+          VM editor), which grows its PVC.
+        </Alert>
+      )}
       {/* Name and Namespace */}
       <FormSection icon="mdi:information-outline" title="Basic Information" color="other" noGrid>
         <MandatoryTextField
@@ -605,9 +612,15 @@ export default function ImportVolumeForm({
             onChange={e => updateStorageSize(e.target.value, storageSizeUnit)}
             inputProps={{ min: 1, type: 'number' }}
             showErrors={showErrors}
-            helperText="Storage size for the volume"
+            disabled={editMode}
+            helperText={
+              editMode
+                ? 'Size it was created with. Expand the disk on the DataVolume page (grows its PVC)'
+                : 'Storage size for the volume'
+            }
           />
           <Select
+            disabled={editMode}
             value={storageSizeUnit}
             onChange={e => updateStorageSize(storageSizeValue, e.target.value as 'Mi' | 'Gi')}
             sx={{ minWidth: 80 }}
