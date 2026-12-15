@@ -27,10 +27,27 @@ async function discover(): Promise<boolean> {
   return !!resources?.resources?.some(r => r.name === 'ipamclaims');
 }
 
-/** Check the cluster shown (again if it changed since the last check). */
-export async function detectIPAMCRD(force = false): Promise<boolean> {
+const RETRY_DELAY_MS = 5000;
+const MAX_RETRIES = 12; // ~1 minute, like the feature gate loader
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** No answer, 401 or 5xx: may go away by itself (e.g. 502 right after login). */
+function isTransient(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  return status === undefined || status === 401 || status >= 500;
+}
+
+/**
+ * Check the cluster shown (again if it changed since the last check). A transient failure is
+ * retried in the background (up to about a minute); 403/404 are final answers.
+ */
+export async function detectIPAMCRD(force = false, attempt = 0): Promise<boolean> {
   const cluster = currentCluster();
   if (!force && checkedCluster === cluster) return available;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   checkedCluster = cluster;
   if (available) {
     available = false;
@@ -39,8 +56,15 @@ export async function detectIPAMCRD(force = false): Promise<boolean> {
   let result = false;
   try {
     result = await discover();
-  } catch {
+  } catch (err) {
     result = false;
+    if (checkedCluster === cluster && isTransient(err) && attempt < MAX_RETRIES) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        // Only if the user is still on that cluster
+        if (checkedCluster === cluster) detectIPAMCRD(true, attempt + 1);
+      }, RETRY_DELAY_MS);
+    }
   }
   // Ignore the answer if the user switched cluster meanwhile
   if (checkedCluster === cluster && result !== available) {
