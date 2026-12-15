@@ -30,6 +30,7 @@ import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } 
 import useVMActions from '../../hooks/useVMActions';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
 import CdromConsoleMenu from './CdromConsoleMenu';
+import { consoleSessionKey } from './consoleSession';
 
 // ── Terminal types ──────────────────────────────────────────────────────
 
@@ -136,6 +137,10 @@ export const TerminalPanel = React.forwardRef<
   onInputRef.current = onInput;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  // Reconnect only when the session identity changes, not on every watch update of item.
+  const itemRef = useRef(item);
+  itemRef.current = item;
+  const sessionKey = consoleSessionKey(item);
 
   const encoderRef = useRef(new TextEncoder());
   const decoderRef = useRef(new TextDecoder('utf-8'));
@@ -240,7 +245,7 @@ export const TerminalPanel = React.forwardRef<
 
     (async function () {
       onStatusChangeRef.current('connecting');
-      execRef.current = await item.exec(items => onData(xtermRef.current!, items), {
+      execRef.current = await itemRef.current.exec(items => onData(xtermRef.current!, items), {
         reconnectOnFailure: false,
         failCb: () => {
           xtermRef.current?.xterm.write(encoderRef.current.encode(t('\r\n')));
@@ -268,7 +273,7 @@ export const TerminalPanel = React.forwardRef<
       execRef.current?.cancel();
       window.removeEventListener('resize', handler);
     };
-  }, [active, terminalRef, item]);
+  }, [active, terminalRef, sessionKey]);
 
   // Use ResizeObserver to refit terminal whenever container size changes
   // This handles dialog open animation, fullscreen toggle, and window resize
@@ -616,6 +621,12 @@ export const VNCPanel = React.forwardRef<
   const desktopCheckTimerRef = useRef<number | null>(null);
   const vmRef = useRef(vm);
   vmRef.current = vm;
+  // Reconnect only when the session identity changes, not on every watch update of item.
+  const itemRef = useRef(item);
+  itemRef.current = item;
+  const sessionKey = consoleSessionKey(item);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
 
   const actions: VNCPanelActions = {
     sendCtrlAltDel: () => rfbRef.current?.sendCtrlAltDel(),
@@ -676,7 +687,7 @@ export const VNCPanel = React.forwardRef<
     }
 
     setLocalStatus('connecting');
-    onStatusChange('connecting');
+    onStatusChangeRef.current('connecting');
     setErrorMessage('');
     setTabletWarning(false);
 
@@ -698,7 +709,7 @@ export const VNCPanel = React.forwardRef<
 
         rfb.addEventListener('connect', () => {
           setLocalStatus('connected');
-          onStatusChange('connected');
+          onStatusChangeRef.current('connected');
 
           // Periodically check if this is a desktop VM without tablet
           if (vmRef.current) {
@@ -748,7 +759,7 @@ export const VNCPanel = React.forwardRef<
 
         rfb.addEventListener('disconnect', (e: { detail: { clean: boolean } }) => {
           setLocalStatus('disconnected');
-          onStatusChange('disconnected');
+          onStatusChangeRef.current('disconnected');
           if (!e.detail.clean) {
             setErrorMessage('VNC connection lost.');
           }
@@ -760,7 +771,7 @@ export const VNCPanel = React.forwardRef<
       } catch (error) {
         console.error('VNC connection error:', error);
         setLocalStatus('disconnected');
-        onStatusChange('disconnected');
+        onStatusChangeRef.current('disconnected');
         setErrorMessage('Failed to create VNC connection.');
       }
     }
@@ -769,7 +780,7 @@ export const VNCPanel = React.forwardRef<
     // right after the call — poll for it and attach noVNC as soon as it exists,
     // while it's still CONNECTING, so the RFB handshake isn't missed.
     try {
-      vncConn = item.vnc(() => {}, { reconnect: false } as StreamArgs);
+      vncConn = itemRef.current.vnc(() => {}, { reconnect: false } as StreamArgs);
     } catch (error) {
       console.error('VNC stream error:', error);
     }
@@ -785,7 +796,7 @@ export const VNCPanel = React.forwardRef<
         window.setTimeout(attachWhenReady, 10);
       } else {
         setLocalStatus('disconnected');
-        onStatusChange('disconnected');
+        onStatusChangeRef.current('disconnected');
         setErrorMessage('Failed to open VNC stream.');
       }
     };
@@ -807,7 +818,7 @@ export const VNCPanel = React.forwardRef<
         /* ignore */
       }
     };
-  }, [active, item]);
+  }, [active, sessionKey]);
 
   const alertSx = {
     position: 'absolute' as const,
