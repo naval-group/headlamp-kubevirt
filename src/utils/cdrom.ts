@@ -134,9 +134,9 @@ export function addCdromDrive(
 /** Remove a CD-ROM drive and its media. */
 export function removeCdromDrive(vm: Obj, name: string): Obj {
   const spec = cloneTemplateSpec(vm);
-  spec.domain.devices.disks = (spec.domain?.devices?.disks || []).filter(
-    (d: Obj) => d.name !== name
-  );
+  spec.domain = spec.domain || {};
+  spec.domain.devices = spec.domain.devices || {};
+  spec.domain.devices.disks = (spec.domain.devices.disks || []).filter((d: Obj) => d.name !== name);
   spec.volumes = (spec.volumes || []).filter((v: Obj) => v.name !== name);
   return withTemplateSpec(vm, spec);
 }
