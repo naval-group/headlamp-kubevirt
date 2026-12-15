@@ -52,6 +52,7 @@ import VMDoctorDialog from '../VMDoctor/VMDoctorDialog';
 import CdromPanel from './CdromPanel';
 import CloneDialog from './CloneDialog';
 import CloneVolumeDialog from './CloneVolumeDialog';
+import ExpandPvcDialog from './ExpandPvcDialog';
 import FloatingNav from './FloatingNav';
 import VMMetrics from './Metrics';
 import MigrateVolumeDialog from './MigrateVolumeDialog';
@@ -132,6 +133,8 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
   const [showSnapshotDialog, setShowSnapshotDialog] = useState(false);
   const [showEditDialog, setShowEditDialog] = useState(false);
   const [showDoctor, setShowDoctor] = useState(false);
+  // DataVolume whose PVC is being expanded (DataVolumes tab)
+  const [expandDv, setExpandDv] = useState<string | null>(null);
   const [showCloneDialog, setShowCloneDialog] = useState(false);
   const [showLaunchLikeThis, setShowLaunchLikeThis] = useState(false);
   const [migrateVolumeName, setMigrateVolumeName] = useState<string | undefined>(undefined);
@@ -1005,8 +1008,30 @@ export default function VirtualMachineDetails(props: VirtualMachineDetailsProps)
                               label: 'Storage Class',
                               getter: (dv: InstanceType<typeof DataVolume>) => dv.getStorageClass(),
                             },
+                            {
+                              label: '',
+                              getter: (dv: InstanceType<typeof DataVolume>) =>
+                                pvcSizes.has(pvcKey(dv.getNamespace(), dv.getName())) && (
+                                  <Button
+                                    size="small"
+                                    variant="outlined"
+                                    onClick={() => setExpandDv(dv.getName())}
+                                  >
+                                    Expand
+                                  </Button>
+                                ),
+                            },
                           ]}
                         />
+                        {expandDv && (
+                          <ExpandPvcDialog
+                            open
+                            namespace={namespace}
+                            pvcName={expandDv}
+                            diskName={expandDv}
+                            onClose={() => setExpandDv(null)}
+                          />
+                        )}
                         {cdiPods.length > 0 && (
                           <Box sx={{ mt: 2 }}>
                             <Typography variant="subtitle2" sx={{ mb: 1 }}>

@@ -349,6 +349,26 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     expect(screen.getByDisplayValue('disk-6')).toBeInTheDocument();
   });
 
+  it('a new blank DataVolume disk leaves access and volume mode to the StorageProfile', () => {
+    // A hard-coded Block volume cannot be provisioned on an NFS storage class
+    const latest = renderForm(vmWithDisks(), false);
+    fireEvent.click(screen.getByText('Add Disk').closest('button') as HTMLElement);
+    const sourceSelect = screen
+      .getAllByText('Empty Disk')
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(sourceSelect);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('DataVolume (Blank)'));
+    expect(screen.getAllByText('Storage class default')).toHaveLength(2);
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+
+    const dvt = latest.current.spec.dataVolumeTemplates.find(
+      (t: Resource) => t.spec?.source?.blank && t.metadata.name !== 'vm-a-scratch'
+    );
+    expect(dvt.spec.storage.volumeMode).toBeUndefined();
+    expect(dvt.spec.storage.accessModes).toBeUndefined();
+  });
+
   it('a new disk does not get a name whose DataVolume is used by a renamed disk', () => {
     const vm = vmWithDisks();
     // "logs" was renamed from disk-5 and still uses the DataVolume vm-a-disk-5

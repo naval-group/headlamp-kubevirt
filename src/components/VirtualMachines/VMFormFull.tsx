@@ -613,8 +613,9 @@ export default function VMFormFull({
         sourceType = 'empty';
       }
 
-      // volumeMode: from the DataVolumeTemplate, else guessed (a serial means Block)
-      const volumeMode = dvtVolumeMode || (diskDevice?.serial ? 'Block' : 'Filesystem');
+      // volumeMode: from the DataVolumeTemplate (unset = StorageProfile default), else a serial
+      // means Block
+      const volumeMode = dvtVolumeMode || (diskDevice?.serial ? ('Block' as const) : undefined);
       const serial = diskDevice?.serial;
 
       return {
@@ -626,7 +627,7 @@ export default function VMFormFull({
         volumeMode,
         serial,
         bootOrder: diskDevice?.bootOrder,
-        accessMode: dvtAccessMode || ('ReadWriteOnce' as const),
+        accessMode: dvtAccessMode,
         size: dvtSize || vol.emptyDisk?.capacity || '10Gi',
         storageClass: dvtStorageClass,
         preallocation: dvtPreallocation,
@@ -971,8 +972,9 @@ export default function VMFormFull({
     bus: 'virtio',
     size: '10Gi',
     storageClass: '',
-    accessMode: 'ReadWriteOnce',
-    volumeMode: 'Block',
+    // Unset: CDI takes access and volume mode from the storage class's StorageProfile
+    accessMode: undefined,
+    volumeMode: undefined,
     isBootable: false,
     preallocation: false,
   });
@@ -1870,8 +1872,8 @@ export default function VMFormFull({
       bus: 'virtio',
       size: '10Gi',
       storageClass: selectedBootSource?.getStorageClass() || '',
-      accessMode: 'ReadWriteOnce',
-      volumeMode: 'Block',
+      accessMode: undefined,
+      volumeMode: undefined,
       isBootable: false,
       preallocation: false,
     });
@@ -2171,8 +2173,9 @@ export default function VMFormFull({
           },
           ...(disk.storageClass &&
             disk.storageClass !== '-' && { storageClassName: disk.storageClass }),
-          accessModes: [disk.accessMode || 'ReadWriteOnce'],
-          volumeMode: disk.volumeMode || 'Filesystem',
+          // Unset: CDI fills them from the StorageProfile (spec.storage API)
+          ...(disk.accessMode && { accessModes: [disk.accessMode] }),
+          ...(disk.volumeMode && { volumeMode: disk.volumeMode }),
         },
       },
     };
@@ -4918,17 +4921,17 @@ export default function VMFormFull({
                       <FormControl fullWidth size="small">
                         <Select
                           disabled={lockDiskStorage}
-                          value={diskFormData.accessMode || 'ReadWriteOnce'}
+                          value={diskFormData.accessMode || ''}
+                          displayEmpty
                           onChange={e =>
                             setDiskFormData({
                               ...diskFormData,
-                              accessMode: e.target.value as
-                                | 'ReadWriteOnce'
-                                | 'ReadWriteMany'
-                                | 'ReadOnlyMany',
+                              accessMode: (e.target.value ||
+                                undefined) as AdditionalDisk['accessMode'],
                             })
                           }
                         >
+                          <MenuItem value="">Storage class default</MenuItem>
                           <MenuItem value="ReadWriteOnce">ReadWriteOnce (RWO)</MenuItem>
                           <MenuItem value="ReadWriteMany">ReadWriteMany (RWX)</MenuItem>
                           <MenuItem value="ReadOnlyMany">ReadOnlyMany (ROX)</MenuItem>
@@ -4947,14 +4950,17 @@ export default function VMFormFull({
                       <FormControl fullWidth size="small">
                         <Select
                           disabled={lockDiskStorage}
-                          value={diskFormData.volumeMode || 'Block'}
+                          value={diskFormData.volumeMode || ''}
+                          displayEmpty
                           onChange={e =>
                             setDiskFormData({
                               ...diskFormData,
-                              volumeMode: e.target.value as 'Filesystem' | 'Block',
+                              volumeMode: (e.target.value ||
+                                undefined) as AdditionalDisk['volumeMode'],
                             })
                           }
                         >
+                          <MenuItem value="">Storage class default</MenuItem>
                           <MenuItem value="Filesystem">Filesystem</MenuItem>
                           <MenuItem value="Block">Block</MenuItem>
                         </Select>
