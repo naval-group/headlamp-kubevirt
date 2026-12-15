@@ -18,6 +18,7 @@ import useResourceEditor from '../../hooks/useResourceEditor';
 import { KubeListResponse } from '../../types';
 import FormSection from '../common/FormSection';
 import MandatoryTextField from '../common/MandatoryTextField';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 import CatalogButton from './CatalogButton';
 import { CRON_PRESETS, parseCronExpression } from './cronUtils';
 import ImageCatalogPicker, { CatalogSelection } from './ImageCatalogPicker';
@@ -43,7 +44,6 @@ export default function DataImportCronForm({
   showErrors = false,
 }: DataImportCronFormProps) {
   const { enqueueSnackbar } = useSnackbar();
-  const [namespaces, setNamespaces] = useState<string[]>([]);
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [preferences, setPreferences] = useState<string[]>([]);
   const [catalogOpen, setCatalogOpen] = useState(false);
@@ -134,19 +134,9 @@ export default function DataImportCronForm({
     }
   }, [resource.spec?.schedule]);
 
-  // Fetch namespaces and storage classes
+  // Fetch storage classes and preferences
   useEffect(() => {
     let cancelled = false;
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        if (cancelled) return;
-        const nsList = response?.items?.map(ns => ns.metadata.name) || [];
-        setNamespaces(nsList);
-      })
-      .catch(err => {
-        if (!cancelled) console.error('Failed to fetch namespaces:', err);
-      });
-
     ApiProxy.request('/apis/storage.k8s.io/v1/storageclasses')
       .then((response: KubeListResponse<KubeNamedItem>) => {
         if (cancelled) return;
@@ -268,24 +258,15 @@ export default function DataImportCronForm({
         </Grid>
 
         <Grid item xs={12} md={6}>
-          <MandatoryTextField
-            fullWidth
-            select
-            label="Namespace"
+          <NamespaceAutocomplete
+            required
             value={resource.metadata?.namespace || 'default'}
-            onChange={e => updateMetadata('namespace', e.target.value)}
-            showErrors={showErrors}
+            onChange={ns => updateMetadata('namespace', ns || 'default')}
             helperText={
               editMode ? 'Namespace cannot be changed' : 'Namespace for the DataImportCron'
             }
             disabled={editMode}
-          >
-            {namespaces.map(ns => (
-              <MenuItem key={ns} value={ns}>
-                {ns}
-              </MenuItem>
-            ))}
-          </MandatoryTextField>
+          />
         </Grid>
 
         <Grid item xs={12} md={6}>

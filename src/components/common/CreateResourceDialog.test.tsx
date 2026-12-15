@@ -72,4 +72,10 @@ describe('saveErrorMessage', () => {
     );
     expect(saveErrorMessage({}, false)).toBe('Failed to create resource.');
   });
+  it('explains that a DataVolume cannot be changed, and how to grow its disk', () => {
+    const webhook = new Error(
+      'admission webhook "datavolume-validate.cdi.kubevirt.io" denied the request: Cannot update DataVolume Spec'
+    );
+    expect(saveErrorMessage(webhook, true)).toMatch(/does not allow changing a DataVolume.*Expand/);
+  });
 });

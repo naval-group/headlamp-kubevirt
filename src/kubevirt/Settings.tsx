@@ -32,6 +32,7 @@ import { useEffect, useRef, useState } from 'react';
 import InfoTooltip from '../components/common/InfoTooltip';
 import MetricsEndpointConfig from '../components/common/MetricsEndpointConfig';
 import MultusNadConfig from '../components/common/MultusNadConfig';
+import NamespaceAutocomplete from '../components/common/NamespaceAutocomplete';
 import ResourceEditorDialog from '../components/ResourceEditorDialog';
 import { INSPECTOR_IMAGE } from '../components/VMDoctor/constants';
 import { LiveUpdateConfig, NetworkConfig } from '../types';
@@ -285,7 +286,6 @@ export default function KubeVirtSettings() {
     kubeVirt?.getMonitorAccount() || ''
   );
   const [localHelmRelease, setLocalHelmRelease] = useState('');
-  const [monitoringNamespaces, setMonitoringNamespaces] = useState<string[]>([]);
   const [monitoringServiceAccounts, setMonitoringServiceAccounts] = useState<string[]>([]);
 
   // State for live update configuration
@@ -352,17 +352,6 @@ export default function KubeVirtSettings() {
       }
     }
   }, [kubeVirt]);
-
-  // Fetch namespaces and service accounts for monitoring config
-  useEffect(() => {
-    ApiProxy.request('/api/v1/namespaces')
-      .then((resp: { items?: Array<{ metadata: { name: string } }> }) => {
-        setMonitoringNamespaces(resp?.items?.map(ns => ns.metadata.name) || []);
-      })
-      .catch(() => {
-        enqueueSnackbar('Failed to load namespaces for monitoring config', { variant: 'warning' });
-      });
-  }, []);
 
   useEffect(() => {
     if (!localMonitorNamespace || !isValidK8sName(localMonitorNamespace)) {
@@ -1349,22 +1338,15 @@ export default function KubeVirtSettings() {
                 </Typography>
                 <Grid container spacing={2}>
                   <Grid item xs={12} sm={6}>
-                    <Autocomplete
-                      fullWidth
+                    <NamespaceAutocomplete
                       size="small"
-                      options={monitoringNamespaces}
-                      value={localMonitorNamespace || null}
-                      onChange={(_, newValue) => {
-                        setLocalMonitorNamespace(newValue || '');
+                      label="Monitor Namespace"
+                      value={localMonitorNamespace}
+                      onChange={ns => {
+                        setLocalMonitorNamespace(ns);
                         setLocalMonitorAccount('');
                       }}
-                      renderInput={params => (
-                        <TextField
-                          {...params}
-                          label="Monitor Namespace"
-                          helperText="Namespace where Prometheus is deployed"
-                        />
-                      )}
+                      helperText="Namespace where Prometheus is deployed"
                     />
                   </Grid>
                   <Grid item xs={12} sm={6}>
