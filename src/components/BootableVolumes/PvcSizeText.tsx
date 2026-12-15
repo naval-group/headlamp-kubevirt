@@ -1,6 +1,6 @@
 import { Tooltip, Typography } from '@mui/material';
 import { PvcSize } from '../../hooks/usePvcSizes';
-import { storageBytes } from '../VirtualMachines/ExpandPvcDialog';
+import { formatStorage, storageBytes } from '../VirtualMachines/ExpandPvcDialog';
 
 /**
  * Whether the PVC was expanded beyond the size CDI created it with: the DataVolume's size plus
@@ -21,11 +21,13 @@ export function isExpanded(dvSize: string, pvc: PvcSize | undefined): boolean {
  */
 export default function PvcSizeText({ dvSize, pvc }: { dvSize: string; pvc?: PvcSize }) {
   if (!pvc?.capacity && !pvc?.requested) return <>{dvSize}</>;
-  const current = pvc.resizing ? pvc.requested : pvc.capacity || pvc.requested;
+  const current = formatStorage(pvc.resizing ? pvc.requested : pvc.capacity || pvc.requested);
   return (
     <Tooltip
       title={
-        `PVC capacity ${pvc.capacity || '-'}, requested ${pvc.requested || '-'}. ` +
+        `PVC capacity ${formatStorage(pvc.capacity) || '-'}, requested ${
+          formatStorage(pvc.requested) || '-'
+        }. ` +
         `The DataVolume was created with ${dvSize}; CDI never changes that value, and a ` +
         'filesystem PVC is larger than the disk because of CDI filesystem overhead.'
       }

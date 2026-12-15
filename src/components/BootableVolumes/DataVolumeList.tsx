@@ -6,7 +6,7 @@ import {
   SectionFilterHeader,
   Table,
 } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
-import { Button, Chip } from '@mui/material';
+import { Button, Chip, ListItemIcon, ListItemText, MenuItem } from '@mui/material';
 import { useState } from 'react';
 import useFilteredList from '../../hooks/useFilteredList';
 import usePvcSizes, { pvcKey } from '../../hooks/usePvcSizes';
@@ -14,7 +14,7 @@ import useResourceActions from '../../hooks/useResourceActions';
 import BulkDeleteToolbar from '../common/BulkDeleteToolbar';
 import CreateResourceDialog from '../common/CreateResourceDialog';
 import StandardRowActions from '../common/StandardRowActions';
-import { storageBytes } from '../VirtualMachines/ExpandPvcDialog';
+import ExpandPvcDialog, { storageBytes } from '../VirtualMachines/ExpandPvcDialog';
 import DataVolume from './DataVolume';
 import ImportVolumeForm from './ImportVolumeForm';
 import PvcSizeText from './PvcSizeText';
@@ -24,6 +24,8 @@ export default function DataVolumeList() {
   const items = useFilteredList(rawItems);
   const pvcSizes = usePvcSizes((items || []).map(dv => dv.getNamespace()));
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  // DataVolume whose PVC is being expanded (row action)
+  const [expandDv, setExpandDv] = useState<InstanceType<typeof DataVolume> | null>(null);
   const { setEditItem, setViewYamlItem, setDeleteItem, ActionDialogs } = useResourceActions<
     InstanceType<typeof DataVolume>
   >({
@@ -102,6 +104,21 @@ export default function DataVolumeList() {
               onEdit={setEditItem}
               onViewYaml={setViewYamlItem}
               onDelete={setDeleteItem}
+              extraItems={
+                pvcSizes.has(pvcKey(row.original.getNamespace(), row.original.getName())) && (
+                  <MenuItem
+                    onClick={() => {
+                      closeMenu();
+                      setExpandDv(row.original);
+                    }}
+                  >
+                    <ListItemIcon>
+                      <Icon icon="mdi:resize" />
+                    </ListItemIcon>
+                    <ListItemText>Expand</ListItemText>
+                  </MenuItem>
+                )
+              }
             />,
           ]}
           columns={[
@@ -210,6 +227,16 @@ export default function DataVolumeList() {
       </SectionBox>
 
       {ActionDialogs}
+
+      {expandDv && (
+        <ExpandPvcDialog
+          open
+          namespace={expandDv.getNamespace()}
+          pvcName={expandDv.getName()}
+          diskName={expandDv.getName()}
+          onClose={() => setExpandDv(null)}
+        />
+      )}
 
       <CreateResourceDialog
         open={importDialogOpen}

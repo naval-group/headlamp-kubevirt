@@ -35,6 +35,27 @@ export function storageBytes(q: string | undefined): number {
   return parseFloat(m[1]) * UNITS[m[2] || ''];
 }
 
+const BINARY_UNITS = ['Pi', 'Ti', 'Gi', 'Mi', 'Ki'] as const;
+
+/**
+ * A storage quantity for people: CDI writes PVC sizes in bytes ("80530636800"), shown as
+ * "75Gi". Whole units where possible, else up to 2 decimals; the input if it is not a size.
+ */
+export function formatStorage(q: string | undefined): string {
+  const bytes = storageBytes(q);
+  if (isNaN(bytes)) return q || '';
+  for (const unit of BINARY_UNITS) {
+    const value = bytes / UNITS[unit];
+    if (value >= 1) return `${Number.isInteger(value) ? value : +value.toFixed(2)}${unit}`;
+  }
+  return `${bytes}`;
+}
+
+/** The whole number of Gi at or above a size, as a quantity ("75.3Gi" -> "76Gi"). */
+function ceilGi(bytes: number): string {
+  return `${Math.ceil(bytes / UNITS.Gi)}Gi`;
+}
+
 interface ExpandPvcDialogProps {
   open: boolean;
   namespace: string;
@@ -71,6 +92,8 @@ export default function ExpandPvcDialog({
   const [resizing, setResizing] = useState<string>('');
   const [loadError, setLoadError] = useState<string>('');
   const [newSize, setNewSize] = useState('');
+  // The size error is shown once the user has typed: the field starts at the current size
+  const [touched, setTouched] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -79,6 +102,7 @@ export default function ExpandPvcDialog({
     setLoadError('');
     setCanExpand(null);
     setResizing('');
+    setTouched(false);
     (async () => {
       try {
         const pvc = await ApiProxy.request(
@@ -88,7 +112,9 @@ export default function ExpandPvcDialog({
         const req = pvc?.spec?.resources?.requests?.storage || '';
         setRequested(req);
         setCapacity(pvc?.status?.capacity?.storage || '');
-        setNewSize(req);
+        // Start from the current size in whole Gi (CDI writes the request in bytes)
+        const reqBytes = storageBytes(req);
+        setNewSize(isNaN(reqBytes) ? req : ceilGi(reqBytes));
         const pending = (pvc?.status?.conditions || []).find(
           (c: { type?: string; status?: string }) =>
             ['Resizing', 'FileSystemResizePending'].includes(c.type || '') && c.status === 'True'
@@ -123,8 +149,9 @@ export default function ExpandPvcDialog({
     : isNaN(newBytes)
     ? 'Use a size like 40Gi'
     : !isNaN(oldBytes) && newBytes <= oldBytes
-    ? `Must be larger than ${requested}: disks can only grow`
+    ? `Must be larger than ${formatStorage(requested)}: disks can only grow`
     : '';
+  const showSizeError = touched && !!sizeError;
 
   const expand = async () => {
     setSaving(true);
@@ -171,8 +198,8 @@ export default function ExpandPvcDialog({
                   (storage class <strong>{storageClass}</strong>)
                 </>
               )}
-              : requested <strong>{requested || '-'}</strong>, current size{' '}
-              <strong>{capacity || '-'}</strong>
+              : requested <strong>{formatStorage(requested) || '-'}</strong>, current size{' '}
+              <strong>{formatStorage(capacity) || '-'}</strong>
             </Typography>
             {canExpand === false && (
               <Alert severity="error">
@@ -195,9 +222,18 @@ export default function ExpandPvcDialog({
               label="New size"
               size="small"
               value={newSize}
-              onChange={e => setNewSize(e.target.value)}
-              error={!!sizeError}
-              helperText={sizeError || 'For example 40Gi or 1Ti'}
+              onChange={e => {
+                setNewSize(e.target.value);
+                setTouched(true);
+              }}
+              error={showSizeError}
+              helperText={
+                showSizeError
+                  ? sizeError
+                  : `Larger than ${formatStorage(requested) || 'the current size'}, e.g. ${
+                      isNaN(oldBytes) ? '40Gi' : ceilGi(oldBytes + 10 * UNITS.Gi)
+                    }`
+              }
               disabled={canExpand === false}
               inputProps={{ 'aria-label': 'New size' }}
             />
