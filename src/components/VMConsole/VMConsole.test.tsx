@@ -32,6 +32,12 @@ vi.mock('@novnc/novnc/lib/rfb', () => ({
     disconnect() {}
   },
 }));
+// The real plugin useTranslation loads translations asynchronously and sets state when done,
+// which can land after the test environment is torn down ("window is not defined")
+vi.mock('@kinvolk/headlamp-plugin/lib', async importOriginal => ({
+  ...(await importOriginal<typeof import('@kinvolk/headlamp-plugin/lib')>()),
+  useTranslation: () => ({ t: (s: string) => s }),
+}));
 vi.mock('@kinvolk/headlamp-plugin/lib/ApiProxy', () => ({ request: vi.fn(), stream: vi.fn() }));
 vi.mock('@kinvolk/headlamp-plugin/lib/CommonComponents', () => ({ Dialog: () => null }));
 vi.mock('../../hooks/useVMActions', () => ({ default: () => ({ actions: [] }) }));
