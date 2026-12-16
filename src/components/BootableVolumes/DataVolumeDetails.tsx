@@ -3,6 +3,7 @@ import { Resource } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import {
   Alert,
   Box,
+  Button,
   Card,
   CardContent,
   Chip,
@@ -13,20 +14,27 @@ import {
 } from '@mui/material';
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
+import usePvcSizes, { pvcKey } from '../../hooks/usePvcSizes';
 import { KubeCondition } from '../../types';
 import CopyCodeBlock from '../common/CopyCodeBlock';
 import CreateResourceDialog from '../common/CreateResourceDialog';
+import ExpandPvcDialog from '../VirtualMachines/ExpandPvcDialog';
 import DataVolume from './DataVolume';
 import ImportVolumeForm from './ImportVolumeForm';
+import PvcSizeText, { isExpanded } from './PvcSizeText';
 
 export default function DataVolumeDetails() {
   const { namespace, name } = useParams<{ namespace: string; name: string }>();
   const [dv] = DataVolume.useGet(name, namespace);
   const [editOpen, setEditOpen] = useState(false);
+  const [expandOpen, setExpandOpen] = useState(false);
+  const pvcSizes = usePvcSizes(namespace ? [namespace] : []);
 
   if (!dv) {
     return null;
   }
+
+  const pvc = pvcSizes.get(pvcKey(dv.getNamespace(), dv.getName()));
 
   const renderSourceDetails = () => {
     const sourceSpec = dv.spec?.source;
@@ -212,9 +220,29 @@ export default function DataVolumeDetails() {
 
               <Box sx={{ mb: 2 }}>
                 <Typography variant="caption" color="text.secondary">
-                  Size
+                  Size (PVC)
                 </Typography>
-                <Typography variant="body1">{dv.getSize()}</Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Typography variant="body1">
+                    <PvcSizeText dvSize={dv.getSize()} pvc={pvc} />
+                  </Typography>
+                  {pvc && (
+                    <Button
+                      size="small"
+                      startIcon={<Icon icon="mdi:resize" />}
+                      onClick={() => setExpandOpen(true)}
+                    >
+                      Expand
+                    </Button>
+                  )}
+                </Box>
+                {pvc && (
+                  <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                    {isExpanded(dv.getSize(), pvc)
+                      ? `Expanded on the PVC. The DataVolume still shows ${dv.getSize()}, the size it was created with: CDI does not allow changing a DataVolume.`
+                      : `Created with ${dv.getSize()}. Disks are expanded on the PVC; the DataVolume keeps its original size.`}
+                  </Typography>
+                )}
               </Box>
 
               <Box sx={{ mb: 2 }}>
@@ -326,6 +354,15 @@ export default function DataVolumeDetails() {
         )}
       </Grid>
 
+      {expandOpen && (
+        <ExpandPvcDialog
+          open={expandOpen}
+          namespace={dv.getNamespace()}
+          pvcName={dv.getName()}
+          diskName={dv.getName()}
+          onClose={() => setExpandOpen(false)}
+        />
+      )}
       <CreateResourceDialog
         open={editOpen}
         onClose={() => setEditOpen(false)}

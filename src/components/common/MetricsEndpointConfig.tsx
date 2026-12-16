@@ -31,6 +31,7 @@ import {
   useMetricsEndpoint,
 } from '../../utils/metricsEndpoint';
 import { discoverPrometheus } from '../../utils/prometheus';
+import NamespaceAutocomplete from './NamespaceAutocomplete';
 
 const CONFIGMAP_NAME = 'headlamp-kubevirt-config';
 
@@ -51,7 +52,6 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
   const [saveError, setSaveError] = useState('');
 
   // Service picker state
-  const [allNamespaces, setAllNamespaces] = useState<string[]>([]);
   const [allServices, setAllServices] = useState<ServiceInfo[]>([]);
   const [selectedNs, setSelectedNs] = useState('');
   const [selectedSvc, setSelectedSvc] = useState('');
@@ -89,16 +89,6 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
       setOrgId(endpoint.orgId);
     }
   }, [endpoint.baseUrl, endpoint.orgId]);
-
-  // Fetch namespaces on mount
-  useEffect(() => {
-    ApiProxy.request('/api/v1/namespaces')
-      .then((resp: { items?: Array<{ metadata: { name: string } }> }) => {
-        const nsList = resp?.items?.map(ns => ns.metadata.name) || [];
-        setAllNamespaces(nsList.sort());
-      })
-      .catch(() => {});
-  }, []);
 
   // Fetch services when namespace changes
   useEffect(() => {
@@ -260,17 +250,16 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
 
         {mode === 'picker' ? (
           <Box display="flex" gap={1} flexWrap="wrap">
-            <Autocomplete
+            <NamespaceAutocomplete
               size="small"
+              fullWidth={false}
               sx={{ minWidth: 160 }}
-              options={allNamespaces}
-              value={selectedNs || null}
-              onChange={(_e, val) => {
-                setSelectedNs(val || '');
+              value={selectedNs}
+              onChange={ns => {
+                setSelectedNs(ns);
                 setSelectedSvc('');
                 setSelectedPort('');
               }}
-              renderInput={params => <TextField {...params} label="Namespace" />}
             />
 
             <Autocomplete
@@ -509,13 +498,10 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
             selected namespace. All plugin users on this cluster will use this endpoint.
           </Typography>
 
-          <Autocomplete
+          <NamespaceAutocomplete
             size="small"
-            fullWidth
-            options={allNamespaces}
-            value={cmNamespace || null}
-            onChange={(_e, val) => setCmNamespace(val || '')}
-            renderInput={params => <TextField {...params} label="Namespace" />}
+            value={cmNamespace}
+            onChange={setCmNamespace}
             sx={{ mb: 2 }}
           />
 
