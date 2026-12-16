@@ -102,4 +102,42 @@ describe('metrics endpoint per cluster', () => {
       promUrl('prometheus-h')
     );
   });
+
+  it('Clear removes only the metrics keys from the ConfigMap it was read from, never deletes it', async () => {
+    cluster = 'site-j';
+    const patch = ApiProxy.patch as unknown as ReturnType<typeof vi.fn>;
+    patch.mockReset();
+    patch.mockResolvedValue({});
+    const cmPath = '/api/v1/namespaces/monitoring/configmaps/headlamp-kubevirt-config';
+    request.mockImplementation(async (url: string) => {
+      // This cluster keeps the ConfigMap in monitoring, next to other plugin settings
+      if (url === cmPath) {
+        return {
+          metadata: { namespace: 'monitoring' },
+          data: {
+            metricsEndpoint: promUrl('prometheus-j'),
+            metricsOrgId: '2',
+            metricsDisabled: 'false',
+            'multus.globalNamespaces': 'networks',
+          },
+        };
+      }
+      throw Object.assign(new Error('not found'), { status: 404 });
+    });
+
+    const { result } = renderHook(() => useMetricsEndpoint());
+    await waitFor(() => expect(result.current.baseUrl).toBe(promUrl('prometheus-j')));
+
+    await act(() => clearMetricsEndpoint());
+
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith(cmPath, {
+      data: { metricsEndpoint: null, metricsOrgId: null },
+    });
+    const deletes = request.mock.calls.filter(
+      ([, opts]) => (opts as { method?: string } | undefined)?.method === 'DELETE'
+    );
+    expect(deletes).toEqual([]);
+    await waitFor(() => expect(result.current.source).toBe('none'));
+  });
 });
