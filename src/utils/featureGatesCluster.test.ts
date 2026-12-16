@@ -9,6 +9,7 @@ vi.mock('@kinvolk/headlamp-plugin/lib/components/common', () => ({ SectionBox: (
 import {
   areFeatureGatesLoaded,
   getFeatureGatesCluster,
+  getNetworkBindingPlugins,
   isFeatureGateEnabled,
   loadFeatureGates,
   reloadFeatureGatesIfClusterChanged,
@@ -88,5 +89,29 @@ describe('feature gates per cluster', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('reads the network binding plugins of the cluster, and forgets them on switch', async () => {
+    request.mockResolvedValue({
+      items: [
+        {
+          spec: {
+            configuration: {
+              network: { binding: { vhostuser: {}, ovs: { domainAttachmentType: 'managedTap' } } },
+            },
+          },
+          status: { observedKubeVirtVersion: 'v1.10.0' },
+        },
+      ],
+    });
+    await loadFeatureGates();
+    expect(getNetworkBindingPlugins()).toEqual(['ovs', 'vhostuser']);
+
+    cluster = 'site-b';
+    request.mockResolvedValue(kubevirts([]));
+    reloadFeatureGatesIfClusterChanged();
+    expect(getNetworkBindingPlugins()).toEqual([]);
+    await flush();
+    expect(getNetworkBindingPlugins()).toEqual([]);
   });
 });
