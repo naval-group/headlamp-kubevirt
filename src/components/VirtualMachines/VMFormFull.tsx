@@ -119,7 +119,7 @@ import ImageCatalogPicker, { CatalogSelection } from '../DataImportCrons/ImageCa
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import NetworkAttachmentDefinition from '../NetworkAttachmentDefinitions/NetworkAttachmentDefinition';
 import CdromMediaDialog, { CdromMediaOption } from './CdromMediaDialog';
-import ExpandPvcDialog from './ExpandPvcDialog';
+import ExpandPvcDialog, { formatStorage } from './ExpandPvcDialog';
 import type { VMArchitecture } from './vmArchitecture';
 import {
   DEFAULT_VM_ARCHITECTURE,
@@ -4023,7 +4023,9 @@ export default function VMFormFull({
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">
-                        {(diskPvc(disk) && pvcSizes[diskPvc(disk) as string]) || disk.size || '-'}
+                        {formatStorage(
+                          (diskPvc(disk) && pvcSizes[diskPvc(disk) as string]) || disk.size
+                        ) || '-'}
                       </Typography>
                     </TableCell>
                     <TableCell>

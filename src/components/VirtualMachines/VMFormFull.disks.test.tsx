@@ -37,7 +37,11 @@ vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
         items: url.includes('/datavolumes')
           ? [{ metadata: { name: 'vm-a-scratch' } }, { metadata: { name: 'vm-a-disk-3' } }]
           : url.includes('/persistentvolumeclaims')
-          ? [{ metadata: { name: 'r' }, status: { capacity: { storage: '30Gi' } } }]
+          ? [
+              { metadata: { name: 'r' }, status: { capacity: { storage: '30Gi' } } },
+              // CDI adds filesystem overhead: a 1Gi request on NFS gets 1280Mi
+              { metadata: { name: 'bootstrap' }, status: { capacity: { storage: '1280Mi' } } },
+            ]
           : [],
       });
     }),
@@ -210,7 +214,8 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     const latest = renderForm(vmWithOsDisk());
     const before = latest.current;
     await listsLoaded();
-    fireEvent.click(screen.getByLabelText('Expand disk'));
+    const osRow = screen.getByText('vm-a-root').closest('tr') as HTMLElement;
+    fireEvent.click(within(osRow).getByLabelText('Expand disk'));
     const size = await screen.findByLabelText('New size');
     await screen.findByText(/requested/);
     fireEvent.change(size, { target: { value: '20Gi' } });
@@ -310,6 +315,13 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     const sizeCell = (name: string) =>
       (screen.getByText(name).closest('tr') as HTMLElement).querySelectorAll('td')[2];
     expect(sizeCell('tools')).toHaveTextContent(/^-$/);
+  });
+
+  it('a PVC size is shown in Gi like on the VM page (1280Mi -> 1.25Gi)', async () => {
+    renderForm(vmWithDisks());
+    await listsLoaded();
+    const row = screen.getByText('bootstrap-data').closest('tr') as HTMLElement;
+    expect(within(row).getByText('1.25Gi')).toBeInTheDocument();
   });
 
   it('a container disk switched to an empty disk gets the 10Gi default', () => {
