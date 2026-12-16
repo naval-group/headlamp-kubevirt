@@ -140,3 +140,22 @@ export function buildTemplateResource(opts: {
     },
   };
 }
+
+/**
+ * Where a VM created from a template goes: its own `metadata.namespace` after parameter
+ * substitution, else the template's namespace. `parameters` lists the parameters that the
+ * namespace comes from (the template lets the user choose it), empty when it is fixed.
+ */
+export function templateTargetNamespace(
+  vm: unknown,
+  params: Array<{ name: string; value?: string }>,
+  values: Record<string, string>,
+  templateNamespace: string
+): { namespace: string; parameters: string[] } {
+  const meta = (vm as { metadata?: { namespace?: unknown } } | null)?.metadata;
+  const raw = typeof meta?.namespace === 'string' ? meta.namespace : '';
+  const declared = new Set(params.map(p => p.name));
+  const parameters = extractParams(raw).filter(n => declared.has(n));
+  const namespace = raw ? processTemplateObject(raw, params, values).trim() : '';
+  return { namespace: namespace || templateNamespace, parameters };
+}
