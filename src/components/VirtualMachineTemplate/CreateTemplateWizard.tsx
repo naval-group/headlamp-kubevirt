@@ -195,9 +195,9 @@ export default function CreateTemplateWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTemplate]);
 
-  // The VM last read from the editor text: while vmResource is still that object, the
-  // editor keeps the user's own text (comments, quotes, a half-typed line) when the tab is
-  // opened again or the minimal editor is switched.
+  // The VM the editor text describes (written into it, or last read from it): while vmResource
+  // is still that object, the editor keeps the user's own text (comments, quotes, a half-typed
+  // line) when the tab is opened again or the minimal editor is switched.
   const vmFromEditor = useRef<KubeResourceBuilder | null>(null);
 
   // Write the VM as YAML when the editor tab is opened, unless the text already describes it.
@@ -208,6 +208,7 @@ export default function CreateTemplateWizard({
     if (vmTab === 1 && vmResource !== vmFromEditor.current) {
       try {
         setYamlContent(dumpYaml(vmResource));
+        vmFromEditor.current = vmResource;
         setYamlError(null);
       } catch (e) {
         setYamlError(`Failed to generate YAML: ${(e as Error).message}`);

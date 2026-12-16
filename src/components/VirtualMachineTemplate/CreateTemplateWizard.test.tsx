@@ -53,6 +53,15 @@ describe('CreateTemplateWizard YAML editor', () => {
     expect(editor.value).toBe(typed);
   });
 
+  it('the typed text, even half-typed, is kept when leaving and reopening the editor tab', () => {
+    const editor = openEditor();
+    const typed = editor.value.replace(/guest: 1Gi/, "guest: '${{MEM");
+    fireEvent.change(editor, { target: { value: typed } });
+    fireEvent.click(screen.getByRole('tab', { name: /Documentation/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /Editor/ }));
+    expect((screen.getByLabelText('yaml') as HTMLTextAreaElement).value).toBe(typed);
+  });
+
   it('an emptied editor stays empty and says so', () => {
     const editor = openEditor();
     fireEvent.change(editor, { target: { value: '' } });
