@@ -21,15 +21,19 @@ import useFilteredList from '../../hooks/useFilteredList';
 import useResourceActions from '../../hooks/useResourceActions';
 import BulkDeleteToolbar from '../common/BulkDeleteToolbar';
 import CreateButtonWithMode from '../common/CreateButtonWithMode';
+import CreateResourceDialog from '../common/CreateResourceDialog';
 import StandardRowActions from '../common/StandardRowActions';
 import CreateTemplateWizard from './CreateTemplateWizard';
 import ProcessTemplateDialog from './ProcessTemplateDialog';
+import TemplateYamlForm, { emptyTemplate, validateTemplate } from './TemplateYamlForm';
 import VirtualMachineTemplate from './VirtualMachineTemplate';
 
 export default function VirtualMachineTemplateList() {
   const { items: rawItems } = VirtualMachineTemplate.useList();
   const items = useFilteredList(rawItems);
   const [createOpen, setCreateOpen] = useState(false);
+  // Create with YAML: the whole template in an editor (the wizard only edits its VM as YAML)
+  const [createYamlOpen, setCreateYamlOpen] = useState(false);
   const [processDialog, setProcessDialog] = useState<{
     open: boolean;
     template: InstanceType<typeof VirtualMachineTemplate> | null;
@@ -89,7 +93,7 @@ export default function VirtualMachineTemplateList() {
                 key="create"
                 label="Create Template"
                 onCreateForm={() => setCreateOpen(true)}
-                onCreateYAML={() => setCreateOpen(true)}
+                onCreateYAML={() => setCreateYamlOpen(true)}
               />,
             ]}
             noNamespaceFilter={false}
@@ -255,6 +259,17 @@ export default function VirtualMachineTemplateList() {
       )}
 
       <CreateTemplateWizard open={createOpen} onClose={() => setCreateOpen(false)} />
+
+      <CreateResourceDialog
+        open={createYamlOpen}
+        onClose={() => setCreateYamlOpen(false)}
+        title="Create Template"
+        resourceClass={VirtualMachineTemplate}
+        initialResource={emptyTemplate('default')}
+        initialTab={1}
+        formComponent={TemplateYamlForm}
+        validate={validateTemplate}
+      />
 
       <CreateTemplateWizard
         open={!!editWizardTemplate}
