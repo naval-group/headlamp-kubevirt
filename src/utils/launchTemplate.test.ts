@@ -76,6 +76,66 @@ describe('buildLaunchTemplate', () => {
     ]);
   });
 
+  it('boots from a containerDisk: no data disk becomes the boot volume', () => {
+    const src = makeVm();
+    src.spec.dataVolumeTemplates = [
+      { metadata: { name: 'vm-a-data' }, spec: { source: { blank: {} } } },
+    ];
+    src.spec.template.spec.domain.devices.disks = [{ name: 'root' }, { name: 'data' }];
+    src.spec.template.spec.volumes = [
+      { name: 'root', containerDisk: { image: 'registry.example/os-a:latest' } },
+      { name: 'data', dataVolume: { name: 'vm-a-data' } },
+    ];
+    const vm = buildLaunchTemplate(src) as any;
+    expect(vm.spec.dataVolumeTemplates.map((d: any) => d.metadata.name)).toEqual([
+      'vm-a-copy-data',
+    ]);
+    expect(vm.spec.template.spec.volumes).toEqual([
+      { name: 'root', containerDisk: { image: 'registry.example/os-a:latest' } },
+      { name: 'data', dataVolume: { name: 'vm-a-copy-data' } },
+    ]);
+    expect(vm.spec.template.spec.domain.devices.disks.map((d: any) => d.name)).toEqual([
+      'root',
+      'data',
+    ]);
+  });
+
+  it('takes the boot volume from the lowest bootOrder, not the first template', () => {
+    const src = makeVm();
+    src.spec.template.spec.domain.devices.disks = [
+      { name: 'data', bootOrder: 2 },
+      { name: 'root', bootOrder: 1 },
+      { name: 'scratch' },
+    ];
+    // The data disk's template comes first
+    src.spec.dataVolumeTemplates.reverse();
+    const vm = buildLaunchTemplate(src) as any;
+    expect(vm.spec.dataVolumeTemplates.map((d: any) => d.metadata.name)).toEqual([
+      'vm-a-copy-scratch',
+      'vm-a-copy-data',
+      'vm-a-copy-boot-volume',
+    ]);
+    const disks = vm.spec.template.spec.domain.devices.disks;
+    expect(disks.find((d: any) => d.bootOrder === 1).name).toBe('vm-a-copy-boot-volume');
+    expect(disks.find((d: any) => d.bootOrder === 2).name).toBe('data');
+  });
+
+  it('renames a data disk left as "-boot-volume" by an older copy', () => {
+    const src = makeVm();
+    src.metadata.name = 'vm-b';
+    src.spec.dataVolumeTemplates = [
+      { metadata: { name: 'vm-b-boot-volume' }, spec: { source: { blank: {} } } },
+    ];
+    src.spec.template.spec.domain.devices.disks = [{ name: 'root' }, { name: 'data' }];
+    src.spec.template.spec.volumes = [
+      { name: 'root', containerDisk: { image: 'registry.example/os-a:latest' } },
+      { name: 'data', dataVolume: { name: 'vm-b-boot-volume' } },
+    ];
+    const vm = buildLaunchTemplate(src) as any;
+    expect(vm.spec.dataVolumeTemplates[0].metadata.name).toBe('vm-b-copy-volume');
+    expect(vm.spec.template.spec.volumes[1].dataVolume.name).toBe('vm-b-copy-volume');
+  });
+
   it('clears MAC addresses and runtime metadata', () => {
     const vm = buildLaunchTemplate(makeVm()) as any;
     expect(vm.metadata).toEqual({

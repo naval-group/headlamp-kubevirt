@@ -2,7 +2,7 @@
  * Build a clean VM template for "Launch More Like This".
  * Keeps the full spec (disks, networks, cloud-init, etc.) as-is.
  * Strips runtime metadata and per-VM identity (MAC addresses, firmware uuid/serial),
- * renames every DVT (the first to <newname>-boot-volume so the form recognizes it)
+ * renames every DVT (the boot disk's to <newname>-boot-volume so the form recognizes it)
  * and updates all internal references.
  */
 export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<string, unknown> {
@@ -46,7 +46,7 @@ export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<str
   }
 
   // Rename every DVT so the copy does not clash with the source VM's DataVolumes:
-  // the first to <newname>-boot-volume so the form recognizes it, the others to
+  // the boot disk's to <newname>-boot-volume so the form recognizes it, the others to
   // <newname>-<suffix>. Update the volumes (and the boot disk) that reference them.
   const dvts = vm.spec?.dataVolumeTemplates as
     | Array<{ metadata?: { name?: string; creationTimestamp?: string } }>
@@ -58,7 +58,18 @@ export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<str
   }>;
   const disks = (vm.spec?.template?.spec?.domain?.devices?.disks || []) as Array<{
     name?: string;
+    bootOrder?: number;
   }>;
+
+  // The boot DVT is the one behind the disk KubeVirt boots from: the lowest bootOrder, or the
+  // first disk when none has one. A VM that boots from a containerDisk (or a PVC that is not a
+  // DVT) has no boot DVT, so none of its data DVTs becomes "-boot-volume".
+  const ordered = disks.filter(d => typeof d.bootOrder === 'number');
+  const bootDisk = ordered.length
+    ? ordered.reduce((a, b) => ((b.bootOrder as number) < (a.bootOrder as number) ? b : a))
+    : disks[0];
+  const bootVolume = volumes.find(v => v.name === bootDisk?.name);
+  const bootDvtName = bootVolume?.dataVolume?.name || bootVolume?.persistentVolumeClaim?.claimName;
 
   const usedNames = new Set<string>();
   const uniqueName = (base: string) => {
@@ -68,16 +79,22 @@ export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<str
     return name;
   };
 
-  (dvts || []).forEach((dvt, index) => {
+  // Reserve the boot name first, so a data DVT whose own name ends in "-boot-volume" cannot take it
+  const hasBootDvt = (dvts || []).some(d => d.metadata?.name && d.metadata.name === bootDvtName);
+  if (hasBootDvt) usedNames.add(`${newName}-boot-volume`);
+
+  (dvts || []).forEach(dvt => {
     dvt.metadata = dvt.metadata || {};
     const oldDvtName = dvt.metadata.name || '';
+    const isBoot = hasBootDvt && oldDvtName === bootDvtName;
     const suffix =
       originalName && oldDvtName.startsWith(`${originalName}-`)
         ? oldDvtName.slice(originalName.length + 1)
         : oldDvtName;
-    const newDvtName = uniqueName(
-      index === 0 ? `${newName}-boot-volume` : `${newName}-${suffix || 'volume'}`
-    );
+    // A data DVT must not end in "-boot-volume" (e.g. a copy made before this fix), or the form
+    // would treat it as the boot disk
+    const dataSuffix = !suffix || suffix.endsWith('boot-volume') ? 'volume' : suffix;
+    const newDvtName = isBoot ? `${newName}-boot-volume` : uniqueName(`${newName}-${dataSuffix}`);
 
     // Rename DVT
     dvt.metadata.name = newDvtName;
@@ -93,7 +110,7 @@ export function buildLaunchTemplate(vmJson: Record<string, unknown>): Record<str
       }
 
       // The boot volume and its disk take the DVT name so the form recognizes them
-      if (index === 0) {
+      if (isBoot) {
         const oldVolName = vol.name as string;
         vol.name = newDvtName;
         const bootDisk = disks.find(d => d.name === oldVolName);
