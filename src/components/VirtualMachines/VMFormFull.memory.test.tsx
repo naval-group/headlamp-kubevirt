@@ -9,6 +9,9 @@ vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   K8s: { useCluster: () => 'site-a' },
 }));
 vi.mock('../BootableVolumes/DataSource', () => ({ default: { useList: () => ({ items: [] }) } }));
+vi.mock('../Preferences/VirtualMachineClusterPreference', () => ({
+  default: { useList: () => ({ items: [] }) },
+}));
 vi.mock('../InstanceTypes/VirtualMachineClusterInstanceType', () => ({
   default: { useList: () => ({ items: [] }) },
 }));

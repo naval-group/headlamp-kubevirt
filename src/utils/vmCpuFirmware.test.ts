@@ -5,6 +5,7 @@ import {
   withEfiPersistent,
   withFirmwareType,
   withNestedVirtualization,
+  withPreferenceVcpus,
   withSimpleVcpus,
 } from './vmCpuFirmware';
 
@@ -68,6 +69,50 @@ describe('withEfiPersistent', () => {
       uuid: 'u-1',
       serial: 's-1',
       bootloader: { efi: { secureBoot: true, persistent: true } },
+    });
+  });
+});
+
+describe('withPreferenceVcpus', () => {
+  it('uses sockets by default (KubeVirt default, windows.2k25), keeping other fields', () => {
+    expect(withPreferenceVcpus({ cores: 2, model: 'host-model' }, 2, undefined)).toEqual({
+      sockets: 2,
+      model: 'host-model',
+    });
+    expect(withPreferenceVcpus({ cores: 2 }, 4, { preferredCPUTopology: 'sockets' })).toEqual({
+      sockets: 4,
+    });
+  });
+
+  it('follows cores, threads, any and spread (deprecated prefer* names too)', () => {
+    expect(withPreferenceVcpus({ sockets: 2 }, 2, { preferredCPUTopology: 'cores' })).toEqual({
+      cores: 2,
+    });
+    expect(withPreferenceVcpus({}, 2, { preferredCPUTopology: 'preferThreads' })).toEqual({
+      threads: 2,
+    });
+    expect(withPreferenceVcpus({}, 4, { preferredCPUTopology: 'any' })).toEqual({
+      cores: 4,
+      sockets: 1,
+      threads: 1,
+    });
+    expect(withPreferenceVcpus({}, 4, { preferredCPUTopology: 'spread' })).toEqual({
+      sockets: 4,
+      cores: 1,
+      threads: 1,
+    });
+    expect(
+      withPreferenceVcpus({}, 4, {
+        preferredCPUTopology: 'spread',
+        spreadOptions: { across: 'CoresThreads' },
+      })
+    ).toEqual({ cores: 4, threads: 1 });
+  });
+
+  it('raises maxSockets when sockets exceed it', () => {
+    expect(withPreferenceVcpus({ sockets: 2, maxSockets: 4 }, 8, undefined)).toEqual({
+      sockets: 8,
+      maxSockets: 8,
     });
   });
 });

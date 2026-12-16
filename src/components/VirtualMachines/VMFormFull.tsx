@@ -77,6 +77,7 @@ import {
   withEfiPersistent,
   withFirmwareType,
   withNestedVirtualization,
+  withPreferenceVcpus,
   withSimpleVcpus,
 } from '../../utils/vmCpuFirmware';
 import {
@@ -118,6 +119,7 @@ import CatalogButton from '../DataImportCrons/CatalogButton';
 import ImageCatalogPicker, { CatalogSelection } from '../DataImportCrons/ImageCatalogPicker';
 import VirtualMachineClusterInstanceType from '../InstanceTypes/VirtualMachineClusterInstanceType';
 import NetworkAttachmentDefinition from '../NetworkAttachmentDefinitions/NetworkAttachmentDefinition';
+import VirtualMachineClusterPreference from '../Preferences/VirtualMachineClusterPreference';
 import CdromMediaDialog, { CdromMediaOption } from './CdromMediaDialog';
 import ExpandPvcDialog from './ExpandPvcDialog';
 import type { VMArchitecture } from './vmArchitecture';
@@ -235,6 +237,9 @@ interface VMFormFullProps {
   showErrors?: boolean;
 }
 
+/** Label on DataSources / boot volumes naming the preference to use with them. */
+const DEFAULT_PREFERENCE_LABEL = 'instancetype.kubevirt.io/default-preference';
+
 export default function VMFormFull({
   resource,
   onChange,
@@ -247,6 +252,12 @@ export default function VMFormFull({
   // Fetch available resources
   const { items: dataSources } = DataSource.useList();
   const { items: instanceTypes } = VirtualMachineClusterInstanceType.useList();
+  const { items: clusterPreferences } = VirtualMachineClusterPreference.useList();
+  const selectedPreference =
+    resource.spec?.preference?.kind !== 'VirtualMachinePreference' &&
+    resource.spec?.preference?.name
+      ? clusterPreferences?.find(p => p.getName() === resource.spec.preference.name)
+      : undefined;
   const { items: kubeVirtConfigs } = KubeVirt.useList();
 
   // Filter cluster-provided instance types
@@ -1458,10 +1469,19 @@ export default function VMFormFull({
       },
     };
 
+    // The DataSource's default preference (e.g. windows.2k25.virtio) unless one is chosen
+    const defaultPreference = source.metadata?.labels?.[DEFAULT_PREFERENCE_LABEL];
+    const preference =
+      resource.spec?.preference ||
+      (defaultPreference && clusterPreferences?.some(p => p.getName() === defaultPreference)
+        ? { kind: 'VirtualMachineClusterPreference', name: defaultPreference }
+        : undefined);
+
     // Replace only the boot DVT: the DVTs of disks already added stay. The useEffect above keeps
     // the matching volume/disk entries in sync.
     updateSpec({
       dataVolumeTemplates: withBootDvt(resource.spec?.dataVolumeTemplates, dataVolumeTemplate),
+      ...(preference && { preference }),
     });
   };
 
@@ -1542,8 +1562,8 @@ export default function VMFormFull({
     } else {
       // Clear instance type and set default custom resources
       const newSpec = { ...resource.spec };
+      // The preference (guest OS defaults) is independent of the instance type: keep it
       delete newSpec.instancetype;
-      delete newSpec.preference;
 
       onChange({
         ...resource,
@@ -1588,9 +1608,13 @@ export default function VMFormFull({
   const handleCustomCpuChange = (value: string) => {
     const cores = parseInt(value);
     if (!isNaN(cores) && cores > 0) {
-      // One socket, one thread; keep model, features, dedicatedCpuPlacement, numa, ...
+      // One socket, one thread (or the layout the preference needs); keep model, features,
+      // dedicatedCpuPlacement, numa, ...
+      const cpu = resource.spec?.template?.spec?.domain?.cpu;
       updateDomain({
-        cpu: withSimpleVcpus(resource.spec?.template?.spec?.domain?.cpu, cores),
+        cpu: selectedPreference
+          ? withPreferenceVcpus(cpu, cores, selectedPreference.spec?.cpu)
+          : withSimpleVcpus(cpu, cores),
       });
     }
   };
@@ -3474,6 +3498,51 @@ export default function VMFormFull({
           </Box>
         </AccordionSummary>
         <AccordionDetails>
+          <Autocomplete
+            fullWidth
+            size="small"
+            options={(clusterPreferences || [])
+              .map(p => p.getName())
+              .sort((a, b) => a.localeCompare(b))}
+            value={resource.spec?.preference?.name || null}
+            onChange={(_e, name) => {
+              const newSpec = { ...resource.spec };
+              if (name) newSpec.preference = { kind: 'VirtualMachineClusterPreference', name };
+              else delete newSpec.preference;
+              // KubeVirt checks the preference's vCPU requirement only in its preferred
+              // topology (windows.2k25: sockets), so lay the vCPUs out that way
+              const pref = name ? clusterPreferences?.find(p => p.getName() === name) : undefined;
+              const domain = newSpec.template?.spec?.domain;
+              if (pref && domain?.cpu && !newSpec.instancetype) {
+                const vcpus =
+                  (domain.cpu.cores || 1) * (domain.cpu.sockets || 1) * (domain.cpu.threads || 1);
+                newSpec.template = {
+                  ...newSpec.template,
+                  spec: {
+                    ...newSpec.template.spec,
+                    domain: {
+                      ...domain,
+                      cpu: withPreferenceVcpus(domain.cpu, vcpus, pref.spec?.cpu),
+                    },
+                  },
+                };
+              }
+              onChange({ ...resource, spec: newSpec });
+            }}
+            renderInput={params => (
+              <TextField
+                {...params}
+                label="Guest OS preference (optional)"
+                placeholder="e.g. windows.2k25.virtio"
+                helperText={
+                  resource.spec?.preference?.kind === 'VirtualMachinePreference'
+                    ? 'Namespaced preference'
+                    : 'Defaults for the guest OS: Windows gets Hyper-V enlightenments, clock and timers, tablet input, TPM, EFI. Settings made in this form take precedence.'
+                }
+              />
+            )}
+            sx={{ mb: 2 }}
+          />
           <FormControl component="fieldset" sx={{ mb: 2 }}>
             <RadioGroup
               row

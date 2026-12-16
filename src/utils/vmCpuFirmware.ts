@@ -43,6 +43,43 @@ export function withSimpleVcpus(cpu: Obj | undefined, vcpus: number): Obj {
   return out;
 }
 
+/**
+ * `cpu` with `vcpus` laid out the way a preference's preferredCPUTopology asks (KubeVirt's
+ * default when it names none: sockets). KubeVirt checks a preference's CPU requirement only in
+ * that dimension: windows.2k25 (sockets) rejects `cores: 2` as "0 vCPU provided as sockets".
+ * The other dimensions are set to 1, as the spread and any checks multiply them.
+ */
+export function withPreferenceVcpus(
+  cpu: Obj | undefined,
+  vcpus: number,
+  preferenceCpu: { preferredCPUTopology?: string; spreadOptions?: { across?: string } } | undefined
+): Obj {
+  const out: Obj = { ...(cpu || {}) };
+  const t = (preferenceCpu?.preferredCPUTopology || 'sockets').replace(/^prefer/, '').toLowerCase();
+  // spread multiplies sockets x cores (default), cores x threads, or all three
+  const spreadCoresThreads = preferenceCpu?.spreadOptions?.across === 'CoresThreads';
+  const layout =
+    t === 'cores'
+      ? { cores: vcpus }
+      : t === 'threads'
+      ? { threads: vcpus }
+      : t === 'any'
+      ? { cores: vcpus, sockets: 1, threads: 1 }
+      : t === 'spread' && spreadCoresThreads
+      ? { cores: vcpus, threads: 1 }
+      : t === 'spread'
+      ? { sockets: vcpus, cores: 1, threads: 1 }
+      : { sockets: vcpus };
+  delete out.sockets;
+  delete out.cores;
+  delete out.threads;
+  Object.assign(out, layout);
+  if (out.maxSockets !== undefined && out.sockets !== undefined) {
+    out.maxSockets = Math.max(out.maxSockets, out.sockets);
+  }
+  return out;
+}
+
 const NESTED_FEATURES = ['vmx', 'svm'];
 
 /**
