@@ -1,4 +1,4 @@
-import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
+import { getKubeVirtNamespace } from './clusterConfig';
 
 /**
  * Namespaces whose plugin configuration (metrics endpoint ConfigMap, optionally catalog entries)
@@ -10,20 +10,13 @@ import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
  */
 export const TRUSTED_CONFIG_NAMESPACES = ['kubevirt', 'monitoring', 'headlamp'];
 
-/** Namespace of the KubeVirt CR, or null if it cannot be read. */
-export async function getKubeVirtNamespace(): Promise<string | null> {
-  try {
-    const kvResp = (await ApiProxy.request('/apis/kubevirt.io/v1/kubevirts')) as {
-      items?: Array<{ metadata?: { namespace?: string } }>;
-    };
-    return kvResp?.items?.[0]?.metadata?.namespace || null;
-  } catch {
-    return null;
-  }
-}
-
 /** Trusted namespaces in lookup order: the KubeVirt namespace first, then the fixed list. */
 export async function getTrustedConfigNamespaces(): Promise<string[]> {
-  const kvNs = await getKubeVirtNamespace();
+  let kvNs: string | null = null;
+  try {
+    kvNs = await getKubeVirtNamespace();
+  } catch {
+    // KubeVirt CR not readable right now: the fixed list still applies
+  }
   return Array.from(new Set([...(kvNs ? [kvNs] : []), ...TRUSTED_CONFIG_NAMESPACES]));
 }
