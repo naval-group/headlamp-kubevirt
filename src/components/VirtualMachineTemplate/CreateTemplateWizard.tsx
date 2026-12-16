@@ -119,60 +119,115 @@ export default function CreateTemplateWizard({
 
   const isEdit = !!initialTemplate;
 
-  // Reset on open — load from initialTemplate if editing
-  useEffect(() => {
-    if (open) {
-      setActiveStep(0);
-      setVmTab(0);
-      setCreating(false);
-      setYamlError(null);
+  // The template being edited, as last read from the cluster (its resourceVersion is sent on save)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const [editSource, setEditSource] = useState<Record<string, any> | null>(null);
+  // The VM loaded into the wizard, and the one shown now: the fresh copy read below only
+  // replaces the loaded one if the user has not changed it yet
+  const loadedVm = useRef<KubeResourceBuilder | null>(null);
+  const currentVm = useRef<KubeResourceBuilder>(vmResource);
+  currentVm.current = vmResource;
 
-      if (initialTemplate) {
-        setTemplateName(initialTemplate.getName());
-        // The template cannot move namespace: show (and store) its own namespace in the VM.
-        const vm = initialTemplate.getVirtualMachineSpec() || defaultVMResource();
-        setVmResource({
-          ...vm,
-          metadata: { ...vm.metadata, namespace: initialTemplate.getNamespace() || 'default' },
-        });
-        setMessage(initialTemplate.getMessage());
-        const params = initialTemplate.getParameters().map(p => ({
-          name: p.name,
-          displayName: p.displayName || '',
-          description: p.description || '',
-          value: p.value || '',
-          generate: (p.generate || '') as '' | 'expression',
-          from: p.from || '',
-          required: p.required || false,
-        }));
-        setParameters(params);
-      } else {
-        setVmResource(defaultVMResource());
-        setTemplateName('');
-        setParameters([]);
-        setMessage('');
-      }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const loadTemplate = (json: Record<string, any>) => {
+    const ns = json.metadata?.namespace || 'default';
+    setTemplateName(json.metadata?.name || '');
+    // The template cannot move namespace: show (and store) its own namespace in the VM.
+    const vm = json.spec?.virtualMachine || defaultVMResource();
+    const shown = { ...vm, metadata: { ...vm.metadata, namespace: ns } };
+    loadedVm.current = shown;
+    setVmResource(shown);
+    setMessage(json.spec?.message || '');
+    setParameters(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (json.spec?.parameters || []).map((p: Record<string, any>) => ({
+        name: p.name,
+        displayName: p.displayName || '',
+        description: p.description || '',
+        value: p.value || '',
+        generate: (p.generate || '') as '' | 'expression',
+        from: p.from || '',
+        required: p.required || false,
+      }))
+    );
+    setEditSource(json);
+  };
+
+  // Reset on open. When editing, load the template the page has, then read the latest copy from
+  // the cluster: the page's copy can be older than the last save (Edit right after saving showed
+  // the template as it was before).
+  useEffect(() => {
+    if (!open) return;
+    setActiveStep(0);
+    setVmTab(0);
+    setCreating(false);
+    setYamlError(null);
+
+    if (!initialTemplate) {
+      setEditSource(null);
+      loadedVm.current = null;
+      setVmResource(defaultVMResource());
+      setTemplateName('');
+      setParameters([]);
+      setMessage('');
+      return;
     }
+    loadTemplate(initialTemplate.jsonData);
+    let cancelled = false;
+    const ns = initialTemplate.getNamespace() || 'default';
+    ApiProxy.request(
+      `/apis/template.kubevirt.io/v1alpha1/namespaces/${encodeURIComponent(
+        ns
+      )}/virtualmachinetemplates/${encodeURIComponent(initialTemplate.getName())}`
+    )
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .then((latest: Record<string, any>) => {
+        if (!cancelled && latest?.metadata && currentVm.current === loadedVm.current) {
+          loadTemplate(latest);
+        }
+      })
+      .catch(() => {
+        // Keep the page's copy; saving reports a conflict if it is out of date
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTemplate]);
 
-  // Sync YAML when switching to editor tab
+  // The VM the editor text describes (written into it, or last read from it): while vmResource
+  // is still that object, the editor keeps the user's own text (comments, quotes, a half-typed
+  // line) when the tab is opened again or the minimal editor is switched.
+  const vmFromEditor = useRef<KubeResourceBuilder | null>(null);
+
+  // Write the VM as YAML when the editor tab is opened, unless the text already describes it.
+  // Not on every change of vmResource: typing in the editor updates vmResource, and writing it
+  // back while typing moved the cursor, reformatted the text and undid deletions (a cleared
+  // value came back as null).
   useEffect(() => {
-    if (vmTab === 1) {
+    if (vmTab === 1 && vmResource !== vmFromEditor.current) {
       try {
         setYamlContent(dumpYaml(vmResource));
+        vmFromEditor.current = vmResource;
         setYamlError(null);
       } catch (e) {
         setYamlError(`Failed to generate YAML: ${(e as Error).message}`);
       }
     }
-  }, [vmResource, vmTab]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vmTab]);
 
   const handleYamlChange = (newYaml: string | undefined) => {
-    if (!newYaml) return;
-    setYamlContent(newYaml);
+    // Keep exactly what was typed, even when it is empty or not valid (yet)
+    setYamlContent(newYaml ?? '');
+    if (!newYaml?.trim()) {
+      setYamlError('The VM YAML is empty');
+      return;
+    }
     const parsed = parseYaml(newYaml);
-    if (parsed) {
+    if (parsed && typeof parsed === 'object') {
       setYamlError(null);
+      vmFromEditor.current = parsed as KubeResourceBuilder;
       setVmResource(parsed as KubeResourceBuilder);
     } else {
       setYamlError('Invalid YAML');
@@ -247,7 +302,7 @@ export default function CreateTemplateWizard({
   const templateSpec = useMemo(
     () =>
       buildTemplateResource({
-        existing: initialTemplate?.jsonData,
+        existing: editSource,
         name: templateName.trim() || 'unnamed',
         vmResource,
         parameters: parameters
@@ -266,7 +321,7 @@ export default function CreateTemplateWizard({
           }),
         message,
       }),
-    [vmResource, templateName, parameters, message, initialTemplate]
+    [vmResource, templateName, parameters, message, editSource]
   );
 
   const handleCreate = async () => {
