@@ -16,6 +16,8 @@ Custom images are stored as ConfigMaps with the label `headlamp-kubevirt.io/imag
 
 To only load custom entries from trusted namespaces (the namespace KubeVirt is installed in, then `kubevirt`, `monitoring` and `headlamp`), turn on "Trusted namespaces only" on the catalog page. The setting is stored in the browser.
 
+**"Trusted namespaces only" is off by default.** Out of the box, any user who can create a ConfigMap in their own namespace can add an entry that every other user sees in their catalog. That entry is labelled with its namespace and cannot replace a built-in image, but it is still shown. Each user who does not want entries from other namespaces must turn the setting on in their own browser.
+
 ### Adding a custom image from the UI
 
 Click "Add Image" on the catalog page. The wizard has three steps:
