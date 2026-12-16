@@ -4,6 +4,7 @@ import {
   extractParams,
   processTemplateObject,
   substituteParams,
+  templateTargetNamespace,
 } from './templateUtils';
 
 describe('processTemplateObject', () => {
@@ -118,6 +119,38 @@ describe('buildTemplateResource', () => {
       // the VM inside follows the template namespace, whatever the editor held
       virtualMachine: { metadata: { name: '${VM_NAME}', namespace: 'tenant-a' } },
       parameters: [{ name: 'VM_NAME' }],
+    });
+  });
+});
+
+describe('templateTargetNamespace', () => {
+  const params = [{ name: 'VM_NAME' }, { name: 'TARGET_NS', value: 'tenant-b' }];
+
+  it("uses the namespace in the template's VM, with no parameter to choose", () => {
+    const vm = { metadata: { name: '${VM_NAME}', namespace: 'tenant-a' } };
+    expect(templateTargetNamespace(vm, params, {}, 'templates')).toEqual({
+      namespace: 'tenant-a',
+      parameters: [],
+    });
+  });
+
+  it("falls back to the template's namespace when the VM has none", () => {
+    const vm = { metadata: { name: '${VM_NAME}' } };
+    expect(templateTargetNamespace(vm, params, {}, 'templates')).toEqual({
+      namespace: 'templates',
+      parameters: [],
+    });
+  });
+
+  it('takes the namespace from a parameter when the template uses one', () => {
+    const vm = { metadata: { namespace: '${TARGET_NS}' } };
+    expect(templateTargetNamespace(vm, params, {}, 'templates')).toEqual({
+      namespace: 'tenant-b',
+      parameters: ['TARGET_NS'],
+    });
+    expect(templateTargetNamespace(vm, params, { TARGET_NS: 'tenant-c' }, 'templates')).toEqual({
+      namespace: 'tenant-c',
+      parameters: ['TARGET_NS'],
     });
   });
 });
