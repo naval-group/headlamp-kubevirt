@@ -193,3 +193,16 @@ describe('cdromLiveState', () => {
     expect(cdromLiveState(drive(), running).state).toBe('restart-required');
   });
 });
+
+describe('removeCdromDrive without devices', () => {
+  it('does not throw when the VM has no domain.devices', () => {
+    const vm = {
+      spec: {
+        template: {
+          spec: { domain: {}, volumes: [{ name: 'cdrom', dataVolume: { name: 'iso' } }] },
+        },
+      },
+    };
+    expect(removeCdromDrive(vm, 'cdrom').spec.template.spec.volumes).toEqual([]);
+  });
+});

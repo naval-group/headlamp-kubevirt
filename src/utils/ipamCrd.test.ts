@@ -37,4 +37,44 @@ describe('detectIPAMCRD', () => {
     request.mockRejectedValueOnce({ status: 404 }); // no multus at all
     expect(await detectIPAMCRD()).toBe(false);
   });
+
+  it('retries a transient failure (502 after login) until it gets an answer', async () => {
+    vi.useFakeTimers();
+    try {
+      cluster = 'site-d';
+      request.mockRejectedValueOnce({ status: 502 });
+      expect(await detectIPAMCRD()).toBe(false);
+      request
+        .mockResolvedValueOnce(group(['k8s.cni.cncf.io/v1alpha1']))
+        .mockResolvedValueOnce({ resources: [{ name: 'ipamclaims' }] });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(isIPAMCRDAvailable()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not retry a 403, and stops a pending retry after a cluster switch', async () => {
+    vi.useFakeTimers();
+    try {
+      cluster = 'site-e';
+      request.mockRejectedValueOnce({ status: 403 });
+      expect(await detectIPAMCRD()).toBe(false);
+      request.mockClear();
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(request).not.toHaveBeenCalled();
+
+      cluster = 'site-f';
+      request.mockRejectedValueOnce({ status: 503 });
+      await detectIPAMCRD();
+      cluster = 'site-g';
+      request.mockRejectedValueOnce({ status: 404 });
+      await detectIPAMCRD();
+      request.mockClear();
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

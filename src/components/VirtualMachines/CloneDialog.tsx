@@ -187,6 +187,31 @@ export default function CloneDialog({ open, onClose, vmName, namespace }: CloneD
     }
 
     setCreating(true);
+
+    // KubeVirt never overwrites an existing VM: the clone would stay in RestoreInProgress
+    // ("restore target already exists") with no error shown. Check the name first.
+    try {
+      await ApiProxy.request(
+        `/apis/kubevirt.io/v1/namespaces/${encodeURIComponent(
+          namespace
+        )}/virtualmachines/${encodeURIComponent(trimmed)}`
+      );
+      enqueueSnackbar(`A VM named "${trimmed}" already exists. Choose another name.`, {
+        variant: 'error',
+      });
+      setCreating(false);
+      return;
+    } catch (e: unknown) {
+      if ((e as { status?: number })?.status !== 404) {
+        enqueueSnackbar(
+          `Could not check whether VM "${trimmed}" exists: ${safeError(e, 'clone-target-check')}`,
+          { variant: 'error' }
+        );
+        setCreating(false);
+        return;
+      }
+    }
+
     const cloneResourceName = `clone-${vmName}-${Date.now()}`.substring(0, 63).replace(/-+$/, '');
 
     const cloneSpec: CloneResourceSpec = {
@@ -274,6 +299,7 @@ export default function CloneDialog({ open, onClose, vmName, namespace }: CloneD
     annotationFilters,
     stripMAC,
     stripFirmwareUUID,
+    volumeNamePolicy,
     enqueueSnackbar,
     pollClone,
   ]);

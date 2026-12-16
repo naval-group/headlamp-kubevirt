@@ -5,7 +5,7 @@
  */
 
 import { Icon } from '@iconify/react';
-import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
+import { ApiProxy, K8s } from '@kinvolk/headlamp-plugin/lib';
 import {
   Accordion,
   AccordionDetails,
@@ -50,8 +50,15 @@ import {
   nextCdromName,
   removeCdromDrive,
 } from '../../utils/cdrom';
+import { useClusterConfig } from '../../utils/clusterConfig';
 import { buildRegistryDataVolumeSource } from '../../utils/dataVolumeSource';
 import { hasFeature } from '../../utils/kubevirtVersion';
+import {
+  buildNadOptions,
+  findNadOption,
+  nadListNamespaces,
+  parseMultusConfig,
+} from '../../utils/nadSelection';
 import { parseQuantity } from '../../utils/quantity';
 import { TOOLTIPS } from '../../utils/tooltips';
 import {
@@ -185,6 +192,8 @@ interface VMFormFullProps {
   resource: KubeResourceBuilder;
   onChange: (resource: KubeResourceBuilder) => void;
   editMode?: boolean;
+  /** Shown instead of the default helper text and locks the namespace field (e.g. editing a template) */
+  namespaceLockedReason?: string;
   showErrors?: boolean;
 }
 
@@ -192,6 +201,7 @@ export default function VMFormFull({
   resource,
   onChange,
   editMode = false,
+  namespaceLockedReason,
   showErrors = false,
 }: VMFormFullProps) {
   const { enqueueSnackbar } = useSnackbar();
@@ -832,8 +842,46 @@ export default function VMFormFull({
   // Local state for complex UI interactions
   const [useAdvancedTopologyState, setUseAdvancedTopologyState] = useState(useAdvancedTopology);
 
-  // Fetch NADs for the selected namespace
-  const { items: networkAttachmentDefs } = NetworkAttachmentDefinition.useList({ namespace });
+  // NADs a VM can use, following the Multus settings mirrored in the cluster-wide ConfigMap
+  // headlamp-kubevirt-config: with namespace isolation, the VM's namespace plus the global
+  // namespaces; without it, all namespaces (or, if the user may not list NADs cluster-wide,
+  // the VM's namespace plus the global namespaces).
+  const clusterConfig = useClusterConfig();
+  const multusConfig = React.useMemo(
+    () => parseMultusConfig(clusterConfig.data),
+    [clusterConfig.data]
+  );
+  // Cluster on which listing NADs in all namespaces was forbidden (per cluster: the user may be
+  // allowed on another one)
+  const cluster = K8s.useCluster();
+  const [nadListForbiddenCluster, setNadListForbiddenCluster] = useState<string | null>(null);
+  const nadListAllForbidden = !!cluster && nadListForbiddenCluster === cluster;
+  const nadNamespaces = React.useMemo(
+    () =>
+      clusterConfig.loaded
+        ? nadListNamespaces(namespace, multusConfig, nadListAllForbidden)
+        : [namespace],
+    [clusterConfig.loaded, namespace, multusConfig, nadListAllForbidden]
+  );
+  const { items: networkAttachmentDefs, errors: nadListErrors } =
+    NetworkAttachmentDefinition.useList(nadNamespaces ? { namespace: nadNamespaces } : {});
+  React.useEffect(() => {
+    if (cluster && !nadNamespaces && nadListErrors?.some(e => e?.status === 403)) {
+      setNadListForbiddenCluster(cluster);
+    }
+  }, [cluster, nadNamespaces, nadListErrors]);
+  const nadOptions = React.useMemo(
+    () =>
+      buildNadOptions(
+        (networkAttachmentDefs || []).map(nad => ({
+          namespace: nad.getNamespace(),
+          name: nad.getName(),
+        })),
+        namespace,
+        currentNetworkInterfaces.map(iface => iface.nadName || '')
+      ),
+    [networkAttachmentDefs, namespace, currentNetworkInterfaces]
+  );
 
   // Calculate total vCPUs
   const totalVCPUs = useAdvancedTopologyState
@@ -2584,7 +2632,7 @@ export default function VMFormFull({
             options={namespaces}
             value={namespace}
             onChange={(_, newValue) => handleNamespaceChange(newValue || 'default')}
-            disabled={editMode}
+            disabled={editMode || !!namespaceLockedReason}
             renderInput={params => (
               <TextField
                 {...params}
@@ -2593,6 +2641,8 @@ export default function VMFormFull({
                 helperText={
                   showErrors && !namespace
                     ? 'Namespace is required'
+                    : namespaceLockedReason
+                    ? namespaceLockedReason
                     : editMode
                     ? 'Namespace cannot be changed'
                     : 'Namespace for the VM'
@@ -3410,11 +3460,31 @@ export default function VMFormFull({
                       <Autocomplete
                         fullWidth
                         size="small"
-                        options={networkAttachmentDefs?.map(nad => nad.getName()) || []}
-                        value={iface.nadName || ''}
-                        onChange={(_, newValue) =>
-                          updateNetworkInterface(index, { nadName: newValue || undefined })
+                        options={nadOptions}
+                        groupBy={option => option.namespace}
+                        getOptionLabel={option =>
+                          option.namespace === namespace ? option.name : option.value
                         }
+                        isOptionEqualToValue={(option, value) => option.value === value.value}
+                        value={findNadOption(nadOptions, iface.nadName, namespace)}
+                        onChange={(_, option) =>
+                          updateNetworkInterface(index, { nadName: option?.value || undefined })
+                        }
+                        renderOption={(props, option) => (
+                          <li {...props} key={option.value}>
+                            {option.name}
+                            {option.unlisted && (
+                              <Typography
+                                component="span"
+                                variant="caption"
+                                color="text.secondary"
+                                sx={{ ml: 1 }}
+                              >
+                                (not listed)
+                              </Typography>
+                            )}
+                          </li>
+                        )}
                         renderInput={params => (
                           <TextField {...params} placeholder="Search network attachment..." />
                         )}

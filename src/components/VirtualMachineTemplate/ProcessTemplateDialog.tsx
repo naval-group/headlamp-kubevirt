@@ -16,8 +16,11 @@ import {
 import { useSnackbar } from 'notistack';
 import { useEffect, useMemo, useState } from 'react';
 import { safeError } from '../../utils/sanitize';
-import { substituteParams } from '../../utils/templateUtils';
+import { processTemplateObject, substituteParams } from '../../utils/templateUtils';
 import VirtualMachineTemplate from './VirtualMachineTemplate';
+
+/** Namespace names are RFC 1123 labels. */
+const NAMESPACE_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 
 interface ProcessTemplateDialogProps {
   open: boolean;
@@ -33,6 +36,7 @@ export default function ProcessTemplateDialog({
   const { enqueueSnackbar } = useSnackbar();
   const params = template.getParameters();
   const [values, setValues] = useState<Record<string, string>>({});
+  const [namespace, setNamespace] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
 
@@ -44,12 +48,19 @@ export default function ProcessTemplateDialog({
         if (p.value) defaults[p.name] = p.value;
       });
       setValues(defaults);
+      setNamespace(template.getNamespace() || '');
       setCreating(false);
       setError('');
     }
   }, [open]);
 
+  const namespaceValid = namespace.length <= 63 && NAMESPACE_RE.test(namespace);
+
   const handleCreate = async () => {
+    if (!namespaceValid) {
+      setError('Enter a valid target namespace');
+      return;
+    }
     // Validate required parameters
     const missing = params.filter(p => p.required && !values[p.name]?.trim());
     if (missing.length > 0) {
@@ -71,21 +82,14 @@ export default function ProcessTemplateDialog({
         return;
       }
 
-      // Substitute parameters in the VM spec
-      let vmJson = JSON.stringify(vmSpec);
-      params.forEach(p => {
-        const value = values[p.name] || p.value || '';
-        // Replace ${PARAM_NAME} patterns
-        vmJson = vmJson.replace(new RegExp(`\\$\\{${p.name}\\}`, 'g'), value);
-      });
+      // Substitute parameters on the parsed object (never on serialized JSON)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const vmResource: Record<string, any> = processTemplateObject(vmSpec, params, values);
 
-      const vmResource = JSON.parse(vmJson);
-
-      // Ensure namespace is set
+      // The VM is created in the namespace chosen in the dialog (defaults to the
+      // template's namespace), whatever namespace the stored VM spec carries.
       if (!vmResource.metadata) vmResource.metadata = {};
-      if (!vmResource.metadata.namespace) {
-        vmResource.metadata.namespace = template.getNamespace();
-      }
+      vmResource.metadata.namespace = namespace;
 
       // Ensure apiVersion and kind
       if (!vmResource.apiVersion) vmResource.apiVersion = 'kubevirt.io/v1';
@@ -134,6 +138,21 @@ export default function ProcessTemplateDialog({
             <> Parameters with generators will be auto-filled if left empty.</>
           )}
         </Typography>
+
+        <TextField
+          label="Target Namespace"
+          value={namespace}
+          onChange={e => setNamespace(e.target.value.trim())}
+          error={!namespaceValid}
+          helperText={
+            namespaceValid
+              ? 'Namespace where the VM will be created'
+              : 'Lowercase letters, digits and "-", max 63 characters'
+          }
+          size="small"
+          fullWidth
+          sx={{ mt: 1, mb: 2 }}
+        />
 
         {params.length === 0 ? (
           <Alert severity="info">This template has no parameters.</Alert>

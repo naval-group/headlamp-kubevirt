@@ -222,12 +222,13 @@ export async function clearMetricsEndpoint(): Promise<void> {
   localStorage.removeItem(lsKey(LOCALSTORAGE_KEY, cluster));
   localStorage.removeItem(lsKey(LOCALSTORAGE_ORGID_KEY, cluster));
 
-  // Delete ConfigMap if it exists
+  // Remove only the metrics keys: the ConfigMap also holds other cluster-wide plugin settings
+  // (see clusterConfig.ts), so it must not be deleted. Merge patch: null removes a key.
   if (entry.cmNamespace) {
     try {
-      await ApiProxy.request(
+      await ApiProxy.patch(
         `/api/v1/namespaces/${encodeURIComponent(entry.cmNamespace)}/configmaps/${CONFIGMAP_NAME}`,
-        { method: 'DELETE' }
+        { data: { [CONFIGMAP_KEY]: null, [CONFIGMAP_ORGID_KEY]: null } }
       );
     } catch {
       // ConfigMap may already be gone

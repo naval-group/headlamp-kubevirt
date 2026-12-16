@@ -64,8 +64,8 @@ export interface VMVolume {
   containerDisk?: { image: string; imagePullPolicy?: string };
   cloudInitNoCloud?: { userData?: string; networkData?: string; userDataBase64?: string };
   cloudInitConfigDrive?: { userData?: string; networkData?: string; userDataBase64?: string };
-  persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
-  dataVolume?: { name: string };
+  persistentVolumeClaim?: { claimName: string; readOnly?: boolean; hotpluggable?: boolean };
+  dataVolume?: { name: string; hotpluggable?: boolean };
   emptyDisk?: { capacity: string };
   ephemeral?: { persistentVolumeClaim?: { claimName: string } };
   configMap?: { name: string; volumeLabel?: string; optional?: boolean };
