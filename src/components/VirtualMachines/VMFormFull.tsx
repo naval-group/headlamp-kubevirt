@@ -628,7 +628,9 @@ export default function VMFormFull({
         serial,
         bootOrder: diskDevice?.bootOrder,
         accessMode: dvtAccessMode,
-        size: dvtSize || vol.emptyDisk?.capacity || '10Gi',
+        // Only DataVolumes and empty disks have a size; a container disk, Secret, ConfigMap, ... has
+        // none (a PVC's size is read from the PVC). The edit dialog starts new sizes at 10Gi.
+        size: dvtSize || vol.emptyDisk?.capacity,
         storageClass: dvtStorageClass,
         preallocation: dvtPreallocation,
         dataVolumeSourceType,
@@ -1911,7 +1913,8 @@ export default function VMFormFull({
   const [expandPvc, setExpandPvc] = useState<{ pvc: string; disk: string } | null>(null);
 
   const startEditDisk = (index: number) => {
-    setDiskFormData({ ...currentAdditionalDisks[index] });
+    const disk = currentAdditionalDisks[index];
+    setDiskFormData({ ...disk, size: disk.size || '10Gi' });
     setDiskEditIndex(index);
     setShowDiskForm(true);
   };
@@ -2115,7 +2118,7 @@ export default function VMFormFull({
 
     switch (disk.sourceType) {
       case 'empty':
-        return { ...base, emptyDisk: { capacity: disk.size } };
+        return { ...base, emptyDisk: { capacity: disk.size || '10Gi' } };
       case 'blank': {
         const vmN = resource.metadata?.name || '';
         return { ...base, dataVolume: { name: vmN ? `${vmN}-${disk.name}` : disk.name } };
@@ -2154,7 +2157,7 @@ export default function VMFormFull({
       case 'containerPath':
         return { ...base, containerPath: { path: disk.sourceDetail || '/tmp', readOnly: true } };
       default:
-        return { ...base, emptyDisk: { capacity: disk.size } };
+        return { ...base, emptyDisk: { capacity: disk.size || '10Gi' } };
     }
   };
 

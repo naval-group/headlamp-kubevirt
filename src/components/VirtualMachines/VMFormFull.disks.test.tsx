@@ -299,6 +299,41 @@ describe('VMFormFull additional disks', { timeout: 15000 }, () => {
     ).toEqual({ name: 'tmp', emptyDisk: { capacity: '50Gi' } });
   });
 
+  it('a container disk shows no size, not the 10Gi default', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'tools',
+      containerDisk: { image: 'registry.example/tools:1' },
+    });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'tools', disk: { bus: 'virtio' } });
+    renderForm(vm);
+    const sizeCell = (name: string) =>
+      (screen.getByText(name).closest('tr') as HTMLElement).querySelectorAll('td')[2];
+    expect(sizeCell('tools')).toHaveTextContent(/^-$/);
+  });
+
+  it('a container disk switched to an empty disk gets the 10Gi default', () => {
+    const vm = vmWithDisks();
+    vm.spec.template.spec.volumes.push({
+      name: 'tools',
+      containerDisk: { image: 'registry.example/tools:1' },
+    });
+    vm.spec.template.spec.domain.devices.disks.push({ name: 'tools', disk: { bus: 'virtio' } });
+    const latest = renderForm(vm);
+    fireEvent.click(rowButtons('tools')[0]); // pencil
+    const sourceSelect = screen
+      .getAllByText('Container Disk')
+      .map(e => e.closest('[role="combobox"], [role="button"]'))
+      .find(Boolean) as HTMLElement;
+    fireEvent.mouseDown(sourceSelect);
+    fireEvent.click(within(screen.getByRole('listbox')).getByText('Empty Disk'));
+    expect(screen.getByDisplayValue('10')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Save').closest('button') as HTMLElement);
+    expect(
+      latest.current.spec.template.spec.volumes.find((v: Resource) => v.name === 'tools')
+    ).toEqual({ name: 'tools', emptyDisk: { capacity: '10Gi' } });
+  });
+
   it('creating a VM: editing a cloned disk keeps its clone source and volume mode', () => {
     const cloneDvt = {
       metadata: { name: 'vm-a-copy' },
