@@ -52,6 +52,18 @@ describe('ImportVolumeForm', () => {
 
       expect(screen.getByText('Namespace for the DataVolume')).toBeInTheDocument();
     });
+
+    it('accepts a typed namespace (users who cannot list namespaces)', () => {
+      const onChange = vi.fn();
+      render(<ImportVolumeForm resource={makeDV()} onChange={onChange} />);
+
+      const input = screen.getByRole('combobox', { name: /^Namespace/ });
+      fireEvent.change(input, { target: { value: 'tenant-a' } });
+      fireEvent.blur(input);
+
+      expect(onChange).toHaveBeenCalled();
+      expect(onChange.mock.calls.at(-1)[0].metadata.namespace).toBe('tenant-a');
+    });
   });
 
   // ─── Source Types ────────────────────────────────────────────────────
