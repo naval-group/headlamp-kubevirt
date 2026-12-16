@@ -155,9 +155,17 @@ export default function CreateTemplateWizard({
     }
   }, [open, initialTemplate]);
 
-  // Sync YAML when switching to editor tab
+  // The VM last read from the editor text: while vmResource is still that object, the
+  // editor keeps the user's own text (comments, quotes, a half-typed line) when the tab is
+  // opened again or the minimal editor is switched.
+  const vmFromEditor = useRef<KubeResourceBuilder | null>(null);
+
+  // Write the VM as YAML when the editor tab is opened, unless the text already describes it.
+  // Not on every change of vmResource: typing in the editor updates vmResource, and writing it
+  // back while typing moved the cursor, reformatted the text and undid deletions (a cleared
+  // value came back as null).
   useEffect(() => {
-    if (vmTab === 1) {
+    if (vmTab === 1 && vmResource !== vmFromEditor.current) {
       try {
         setYamlContent(dumpYaml(vmResource));
         setYamlError(null);
@@ -165,14 +173,20 @@ export default function CreateTemplateWizard({
         setYamlError(`Failed to generate YAML: ${(e as Error).message}`);
       }
     }
-  }, [vmResource, vmTab]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vmTab]);
 
   const handleYamlChange = (newYaml: string | undefined) => {
-    if (!newYaml) return;
-    setYamlContent(newYaml);
+    // Keep exactly what was typed, even when it is empty or not valid (yet)
+    setYamlContent(newYaml ?? '');
+    if (!newYaml?.trim()) {
+      setYamlError('The VM YAML is empty');
+      return;
+    }
     const parsed = parseYaml(newYaml);
-    if (parsed) {
+    if (parsed && typeof parsed === 'object') {
       setYamlError(null);
+      vmFromEditor.current = parsed as KubeResourceBuilder;
       setVmResource(parsed as KubeResourceBuilder);
     } else {
       setYamlError('Invalid YAML');
