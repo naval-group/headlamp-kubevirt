@@ -81,7 +81,7 @@ export default function CreateCatalogEntryWizard({
       setCreating(false);
 
       if (initialEntry) {
-        setName(initialEntry.name);
+        setName(initialEntry.specName ?? initialEntry.name);
         setDescription(initialEntry.description);
         setIcon(initialEntry.icon);
         setIconColor(initialEntry.iconColor || '#888888');

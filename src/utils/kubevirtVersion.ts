@@ -341,9 +341,9 @@ function publish(version: string, features: KubeVirtCapabilities['features']): v
   if (features.containerPath) {
     level = '1.8+';
   } else if (semver) {
-    if (semver.major >= 1 && semver.minor >= 8) {
+    if (semver.major > 1 || (semver.major === 1 && semver.minor >= 8)) {
       level = '1.8+';
-    } else if (semver.major >= 1 && semver.minor === 7) {
+    } else if (semver.major === 1 && semver.minor === 7) {
       level = '1.7';
     }
   }

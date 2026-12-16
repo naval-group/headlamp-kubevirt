@@ -50,8 +50,8 @@ interface CreateResourceDialogProps {
     showErrors?: boolean;
   }) => React.ReactElement;
   /**
-   * Returns true if the resource is valid and can be created. A string means it is not, and is
-   * shown next to the Save button as the reason.
+   * Returns true if the resource is valid and can be saved. Returning false or a string blocks
+   * the save; a string is shown to the user as the reason.
    */
   validate?: (resource: KubeResourceBuilder) => boolean | string;
 }
@@ -93,6 +93,8 @@ export default function CreateResourceDialog({
   const [dirty, setDirty] = useState(false);
   const validation = validate ? validate(resource) : true;
   const isValid = validation === true;
+  const validationMessage =
+    typeof validation === 'string' ? validation : 'Some required fields are missing';
 
   // Always edit the latest version of the resource: the dialog stays mounted between uses, so
   // take a fresh copy of initialResource each time it opens (not just on first mount). A stale
@@ -196,6 +198,30 @@ export default function CreateResourceDialog({
       console.error(`Failed to ${editMode ? 'update' : 'create'} resource:`, error);
       enqueueSnackbar(saveErrorMessage(error, editMode), { variant: 'error' });
     }
+  };
+
+  // Pending scroll to the first missing field; cancelled when the dialog closes or unmounts.
+  const scrollTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    if (!open) clearTimeout(scrollTimer.current);
+    return () => clearTimeout(scrollTimer.current);
+  }, [open]);
+
+  // Save only when the resource passes `validate`; otherwise show the errors in the form.
+  const validateAndSave = () => {
+    if (validate && !isValid) {
+      setShowErrors(true);
+      // Scroll to the first missing mandatory field
+      clearTimeout(scrollTimer.current);
+      scrollTimer.current = setTimeout(() => {
+        const firstMissing = document.querySelector('[data-mandatory-empty="true"]');
+        if (firstMissing) {
+          firstMissing.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 50);
+      return;
+    }
+    handleSave();
   };
 
   const resetAndClose = () => {
@@ -502,9 +528,7 @@ export default function CreateResourceDialog({
             {showErrors && !isValid && (
               <Chip
                 icon={<Icon icon="mdi:alert-circle-outline" />}
-                label={
-                  typeof validation === 'string' ? validation : 'Some required fields are missing'
-                }
+                label={validationMessage}
                 color="warning"
                 size="small"
                 variant="outlined"
@@ -520,20 +544,7 @@ export default function CreateResourceDialog({
             </Button>
             <Button
               variant="contained"
-              onClick={() => {
-                if (validate && !isValid) {
-                  setShowErrors(true);
-                  // Scroll to the first missing mandatory field
-                  setTimeout(() => {
-                    const firstMissing = document.querySelector('[data-mandatory-empty="true"]');
-                    if (firstMissing) {
-                      firstMissing.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                  }, 50);
-                  return;
-                }
-                handleSave();
-              }}
+              onClick={validateAndSave}
               startIcon={<Icon icon="mdi:check" />}
               disabled={!!yamlError}
             >
@@ -671,11 +682,7 @@ export default function CreateResourceDialog({
                 variant="contained"
                 onClick={() => {
                   setReviewOpen(false);
-                  if (validate && !isValid) {
-                    setShowErrors(true);
-                    return;
-                  }
-                  handleSave();
+                  validateAndSave();
                 }}
                 startIcon={<Icon icon="mdi:check" />}
                 disabled={!!yamlError}

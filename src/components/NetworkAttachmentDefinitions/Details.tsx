@@ -5,6 +5,7 @@ import React, { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { NADAddress, NADConfig, NADRange, NADRoute } from '../../types';
 import CreateResourceDialog from '../common/CreateResourceDialog';
+import { validateNADForDialog } from './nadConfig';
 import NADForm from './NADForm';
 import NetworkAttachmentDefinition from './NetworkAttachmentDefinition';
 
@@ -409,6 +410,7 @@ export default function NADDetails() {
         initialResource={nad.jsonData}
         editMode
         formComponent={NADForm}
+        validate={validateNADForDialog}
       />
     </>
   );

@@ -8,6 +8,7 @@ import {
   isValidMdevSelector,
   isValidPciSelector,
   isValidResourceName,
+  SAFE_ERROR_MAX_LENGTH,
   safeError,
   sanitizeFeatureGateSearch,
   sanitizePromQL,
@@ -327,10 +328,57 @@ describe('safeError', () => {
     expect(safeError(new Error('500 Internal'), 'test')).toBe('Server error');
   });
 
-  it('caps long messages at 120 chars', () => {
-    const long = 'x'.repeat(200);
+  it('caps long messages', () => {
+    const long = 'x'.repeat(SAFE_ERROR_MAX_LENGTH + 100);
     const result = safeError(new Error(long), 'test');
-    expect(result.length).toBeLessThanOrEqual(120);
+    expect(result.length).toBeLessThanOrEqual(SAFE_ERROR_MAX_LENGTH);
+    expect(result.endsWith('…')).toBe(true);
+  });
+
+  /** Error as thrown by Headlamp's ApiProxy.request */
+  function apiError(status: number, statusText: string, message?: string) {
+    return Object.assign(new Error(`${statusText} - ${message}`), { status });
+  }
+
+  it('keeps the Kubernetes API message, including webhook denials', () => {
+    const webhook =
+      'admission webhook "virtualmachine-validator.kubevirt.io" denied the request: ' +
+      'spec.template.spec.domain.devices.disks[0].name "rootdisk" must match a volume. ' +
+      'Check the volumes list.';
+    expect(safeError(apiError(422, 'Unprocessable Entity', webhook), 'test')).toBe(webhook);
+    const forbidden =
+      'virtualmachines.kubevirt.io "vm-a" is forbidden: User "user-a" cannot create resource ' +
+      '"virtualmachines" in API group "kubevirt.io" in the namespace "tenant-a"';
+    expect(safeError(apiError(403, 'Forbidden', forbidden), 'test')).toBe(forbidden);
+    // HTTP/2 responses have an empty statusText
+    expect(safeError(apiError(409, '', 'the object has been modified'), 'test')).toBe(
+      'the object has been modified'
+    );
+  });
+
+  it('does not treat "internal" or "500" inside a message as a server error', () => {
+    expect(safeError(new Error('disk size 500Gi exceeds the internal limit'), 'test')).toBe(
+      'disk size 500Gi exceeds the internal limit'
+    );
+    expect(
+      safeError(apiError(400, 'Bad Request', 'internalTrafficPolicy: invalid value'), 'test')
+    ).toBe('internalTrafficPolicy: invalid value');
+  });
+
+  it('maps 5xx without an API message to a generic text', () => {
+    expect(safeError(apiError(503, 'Service Unavailable'), 'test')).toBe('Server error');
+    expect(safeError(Object.assign(new Error(''), { status: 502 }), 'test')).toBe('Server error');
+    expect(safeError(new Error('Internal Server Error'), 'test')).toBe('Server error');
+    expect(safeError(apiError(404, 'Not Found'), 'test')).toBe('Resource not found');
+  });
+
+  it('removes stack frames, URL credentials/query strings and bearer tokens', () => {
+    const msg = safeError(
+      'fetch https://user-a:secret@site-a.example/api?token=abc123 failed: Bearer abc.def\n' +
+        '    at request (main.js:1:1)',
+      'test'
+    );
+    expect(msg).toBe('fetch https://site-a.example/api failed: Bearer [redacted]');
   });
 
   it('handles string values directly', () => {

@@ -35,6 +35,8 @@ export interface CatalogImage {
   source?: CatalogSource;
   /** ConfigMap name/namespace if source=configmap */
   sourceRef?: string;
+  /** Name as written in the ConfigMap (source=configmap); `name` adds the namespace */
+  specName?: string;
   /** Extended tag definitions for http sourceType */
   extendedTags?: CatalogImageTag[];
 }

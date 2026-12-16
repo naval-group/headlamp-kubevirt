@@ -77,9 +77,9 @@ export default function useResourceActions<T extends KubeObject>({
         <ResourceEditorDialog
           open={!!viewYamlItem}
           onClose={() => setViewYamlItem(null)}
-          onSave={async () => {}}
+          readOnly
           item={viewYamlItem.jsonData}
-          title={`${viewYamlItem.getName()} (read-only)`}
+          title={viewYamlItem.getName()}
           apiVersion={apiVersion}
           kind={kind}
         />

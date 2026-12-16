@@ -27,6 +27,8 @@ import {
   safeIconColor,
   setHiddenImageIds,
 } from '../../utils/catalogUtils';
+import { getCatalogSettings, saveCatalogSettings } from '../../utils/pluginSettings';
+import { TRUSTED_CONFIG_NAMESPACES } from '../../utils/trustedNamespaces';
 import ConfirmDialog from '../common/ConfirmDialog';
 import { CATALOG_CATEGORIES, CatalogCategory, CatalogImage } from '../DataImportCrons/imageCatalog';
 import CreateCatalogEntryWizard from './CreateCatalogEntryWizard';
@@ -42,6 +44,7 @@ export default function CatalogPage() {
   const [editEntry, setEditEntry] = useState<CatalogImage | null>(null);
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => getHiddenImageIds());
   const [showHidden, setShowHidden] = useState(false);
+  const [trustedOnly, setTrustedOnly] = useState(() => getCatalogSettings().trustedNamespacesOnly);
 
   const loadCatalog = async () => {
     setLoading(true);
@@ -52,7 +55,7 @@ export default function CatalogPage() {
 
   useEffect(() => {
     loadCatalog();
-  }, []);
+  }, [trustedOnly]);
 
   const toggleHidden = (imageId: string) => {
     const next = new Set(hiddenIds);
@@ -176,8 +179,30 @@ export default function CatalogPage() {
           {categoryFilter !== 'all' && (
             <Chip label="Clear" size="small" onDelete={() => setCategoryFilter('all')} />
           )}
+          <Box display="flex" alignItems="center" ml="auto">
+            <Tooltip
+              title={`Only load custom images from trusted namespaces: the KubeVirt namespace, ${TRUSTED_CONFIG_NAMESPACES.join(
+                ', '
+              )}. Saved in this browser.`}
+            >
+              <Box display="flex" alignItems="center" gap={0.5}>
+                <Icon icon="mdi:shield-check" width={18} style={{ opacity: 0.6 }} />
+                <Typography variant="caption" color="text.secondary">
+                  Trusted namespaces only
+                </Typography>
+                <Switch
+                  size="small"
+                  checked={trustedOnly}
+                  onChange={(_, checked) => {
+                    saveCatalogSettings({ trustedNamespacesOnly: checked });
+                    setTrustedOnly(checked);
+                  }}
+                />
+              </Box>
+            </Tooltip>
+          </Box>
           {hiddenCount > 0 && (
-            <Box display="flex" alignItems="center" ml="auto">
+            <Box display="flex" alignItems="center">
               <Tooltip title={showHidden ? 'Hide hidden images' : 'Show hidden images'}>
                 <Box display="flex" alignItems="center" gap={0.5}>
                   <Icon

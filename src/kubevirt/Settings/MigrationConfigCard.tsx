@@ -15,6 +15,7 @@ import { useSnackbar } from 'notistack';
 import React, { useState } from 'react';
 import InfoTooltip from '../../components/common/InfoTooltip';
 import { MigrationConfig } from '../../types';
+import { safeError } from '../../utils/sanitize';
 import { TOOLTIPS } from '../../utils/tooltips';
 
 interface MigrationConfigCardProps {
@@ -63,8 +64,11 @@ const MigrationConfigCard = React.memo(function MigrationConfigCard({
     try {
       await onUpdate(config as MigrationConfig);
       enqueueSnackbar('Migration configuration updated successfully', { variant: 'success' });
-    } catch {
-      enqueueSnackbar('Failed to update migration configuration.', { variant: 'error' });
+    } catch (error: unknown) {
+      enqueueSnackbar(
+        `Failed to update migration configuration: ${safeError(error, 'migration-config-update')}`,
+        { variant: 'error' }
+      );
     }
   };
 

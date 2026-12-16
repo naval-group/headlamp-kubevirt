@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { SnackbarProvider } from 'notistack';
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -57,6 +57,31 @@ describe('CreateResourceDialog', () => {
     const { rerender } = render(renderDialog(true, vm('1Gi', '1')));
     rerender(renderDialog(true, vm('3Gi', '3')));
     expect(screen.getByTestId('memory')).toHaveTextContent('1Gi');
+  });
+
+  it('blocks Save and Confirm & Save and shows the message when validate returns a string', () => {
+    const put = vi.fn();
+    render(
+      <SnackbarProvider>
+        <CreateResourceDialog
+          open
+          onClose={vi.fn()}
+          title="Edit"
+          resourceClass={{ apiEndpoint: { put, post: vi.fn() } } as any}
+          initialResource={vm('1Gi', '1')}
+          editMode
+          formComponent={MemoryForm as any}
+          validate={() => 'VLAN: master interface is required'}
+        />
+      </SnackbarProvider>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByText('VLAN: master interface is required')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & Save' }));
+    expect(put).not.toHaveBeenCalled();
   });
 });
 

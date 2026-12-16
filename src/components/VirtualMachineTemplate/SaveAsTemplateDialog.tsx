@@ -80,7 +80,10 @@ export default function SaveAsTemplateDialog({
       });
       onClose();
     } catch (err) {
-      enqueueSnackbar(safeError('Failed to create template request', err), { variant: 'error' });
+      enqueueSnackbar(
+        `Failed to create template request: ${safeError(err, 'template-request-create')}`,
+        { variant: 'error' }
+      );
     } finally {
       setCreating(false);
     }

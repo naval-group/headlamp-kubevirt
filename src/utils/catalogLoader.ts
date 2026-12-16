@@ -5,6 +5,8 @@ import IMAGE_CATALOG, {
   CatalogImageTag,
 } from '../components/DataImportCrons/imageCatalog';
 import { isValidCategory, isValidSourceType } from './catalogUtils';
+import { getPluginSettings } from './pluginSettings';
+import { getTrustedConfigNamespaces } from './trustedNamespaces';
 
 const CATALOG_LABEL = 'headlamp-kubevirt.io/image-catalog';
 
@@ -65,7 +67,10 @@ function parseConfigMapEntry(
 
     return {
       id,
-      name: spec.name,
+      // Show where the entry comes from, so a ConfigMap in any namespace cannot pass itself off
+      // as a built-in image or as another namespace's entry.
+      name: `${spec.name} (${cmNamespace})`,
+      specName: spec.name,
       description: spec.description || '',
       icon: spec.icon || 'mdi:package-variant',
       iconColor: spec.iconColor,
@@ -88,45 +93,66 @@ function parseConfigMapEntry(
   }
 }
 
-/** Fetch all catalog ConfigMaps from all namespaces and parse them */
-export async function loadCustomCatalogEntries(): Promise<CatalogImage[]> {
-  try {
-    const resp = (await ApiProxy.request(
-      `/api/v1/configmaps?labelSelector=${encodeURIComponent(CATALOG_LABEL + '=true')}`
-    )) as {
-      items?: Array<{
-        metadata: { name: string; namespace: string };
-        data?: Record<string, string>;
-      }>;
-    };
-
-    const entries: CatalogImage[] = [];
-    for (const cm of resp?.items || []) {
-      const specData = cm.data?.spec;
-      if (specData) {
-        const entry = parseConfigMapEntry(cm.metadata.name, cm.metadata.namespace, specData);
-        if (entry) entries.push(entry);
-      }
-    }
-    return entries;
-  } catch {
-    return [];
-  }
+interface CatalogConfigMapList {
+  items?: Array<{
+    metadata: { name: string; namespace: string };
+    data?: Record<string, string>;
+  }>;
 }
 
-/** Get the full merged catalog: built-in + custom ConfigMap entries.
- * Custom entries with the same name as built-in override them. */
+/**
+ * Fetch catalog ConfigMaps and parse them. By default they are read from all namespaces; with
+ * `trustedNamespacesOnly` only from the trusted config namespaces (see trustedNamespaces.ts).
+ */
+export async function loadCustomCatalogEntries(
+  options: { trustedNamespacesOnly?: boolean } = {}
+): Promise<CatalogImage[]> {
+  const selector = `labelSelector=${encodeURIComponent(CATALOG_LABEL + '=true')}`;
+  let items: CatalogConfigMapList['items'] = [];
+  if (options.trustedNamespacesOnly) {
+    for (const ns of await getTrustedConfigNamespaces()) {
+      try {
+        const resp = (await ApiProxy.request(
+          `/api/v1/namespaces/${encodeURIComponent(ns)}/configmaps?${selector}`
+        )) as CatalogConfigMapList;
+        items.push(...(resp?.items || []));
+      } catch {
+        // Namespace missing or not readable: skip it
+      }
+    }
+  } else {
+    try {
+      const resp = (await ApiProxy.request(
+        `/api/v1/configmaps?${selector}`
+      )) as CatalogConfigMapList;
+      items = resp?.items || [];
+    } catch {
+      return [];
+    }
+  }
+
+  const entries: CatalogImage[] = [];
+  for (const cm of items) {
+    const specData = cm.data?.spec;
+    if (specData) {
+      const entry = parseConfigMapEntry(cm.metadata.name, cm.metadata.namespace, specData);
+      if (entry) entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Get the full catalog: built-in entries + custom ConfigMap entries.
+ * Built-in entries are always kept: a custom entry never replaces one, even with the same name.
+ * Custom entries are shown with their namespace (e.g. "Ubuntu (tenant-a)").
+ */
 export async function getFullCatalog(): Promise<CatalogImage[]> {
-  const custom = await loadCustomCatalogEntries();
-
-  // Mark built-in entries
+  const custom = await loadCustomCatalogEntries({
+    trustedNamespacesOnly: getPluginSettings().catalog.trustedNamespacesOnly,
+  });
   const builtIn = IMAGE_CATALOG.map(img => ({ ...img, source: 'builtin' as const }));
-
-  // Custom entries override built-in by name match
-  const customNames = new Set(custom.map(c => c.name.toLowerCase()));
-  const filtered = builtIn.filter(b => !customNames.has(b.name.toLowerCase()));
-
-  return [...filtered, ...custom];
+  return [...builtIn, ...custom];
 }
 
 /** ConfigMap YAML for creating a new catalog entry */

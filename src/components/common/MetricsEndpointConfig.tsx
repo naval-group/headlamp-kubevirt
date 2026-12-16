@@ -30,7 +30,15 @@ import {
   TestResult,
   useMetricsEndpoint,
 } from '../../utils/metricsEndpoint';
-import { discoverPrometheus } from '../../utils/prometheus';
+import {
+  discoverPrometheus,
+  MONITORING_NAMESPACES,
+  PrometheusDiscoveryResult,
+} from '../../utils/prometheus';
+import {
+  getTrustedConfigNamespaces,
+  TRUSTED_CONFIG_NAMESPACES,
+} from '../../utils/trustedNamespaces';
 
 const CONFIGMAP_NAME = 'headlamp-kubevirt-config';
 
@@ -49,6 +57,10 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
   const [detecting, setDetecting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+  // Auto-detected endpoint, shown as a suggestion until the user accepts it
+  const [suggestion, setSuggestion] = useState<PrometheusDiscoveryResult | null>(null);
+  // Namespaces the plugin reads the config ConfigMap from (see metricsEndpoint.ts)
+  const [trustedNamespaces, setTrustedNamespaces] = useState<string[]>(TRUSTED_CONFIG_NAMESPACES);
 
   // Service picker state
   const [allNamespaces, setAllNamespaces] = useState<string[]>([]);
@@ -89,6 +101,12 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
       setOrgId(endpoint.orgId);
     }
   }, [endpoint.baseUrl, endpoint.orgId]);
+
+  useEffect(() => {
+    getTrustedConfigNamespaces()
+      .then(setTrustedNamespaces)
+      .catch(() => {});
+  }, []);
 
   // Fetch namespaces on mount
   useEffect(() => {
@@ -142,23 +160,36 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
     setDetecting(true);
     setTestResult(null);
     setSaveError('');
+    setSuggestion(null);
     try {
       const prom = await discoverPrometheus();
       if (prom.available) {
-        setUrl(prom.baseUrl);
-        setMode('manual');
-        const result = await testMetricsEndpoint(prom.baseUrl);
-        setTestResult(result);
+        setSuggestion(prom);
       } else if (prom.installed) {
-        setSaveError('Prometheus service found but not reachable. Check service health.');
+        setSaveError(
+          `Prometheus service ${prom.namespace}/${prom.serviceName} found but not reachable. Check service health.`
+        );
       } else {
-        setSaveError('No Prometheus-compatible service found in the cluster.');
+        setSaveError(
+          `No Prometheus-compatible service found in the monitoring namespaces (${MONITORING_NAMESPACES.join(
+            ', '
+          )}). Use the service picker or a manual URL.`
+        );
       }
     } catch {
       setSaveError('Auto-detect failed.');
     } finally {
       setDetecting(false);
     }
+  };
+
+  const acceptSuggestion = async () => {
+    if (!suggestion) return;
+    const baseUrl = suggestion.baseUrl;
+    setSuggestion(null);
+    setUrl(baseUrl);
+    setMode('manual');
+    setTestResult(await testMetricsEndpoint(baseUrl));
   };
 
   const handleTest = async () => {
@@ -456,7 +487,7 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
                 color="primary"
                 startIcon={<Icon icon="mdi:kubernetes" width={16} />}
                 onClick={() => {
-                  setCmNamespace('');
+                  setCmNamespace(trustedNamespaces[0] || '');
                   setCmModalOpen(true);
                 }}
                 disabled={saving || !url}
@@ -474,6 +505,25 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
             </Tooltip>
           )}
         </Box>
+
+        {suggestion && (
+          <Alert
+            severity="info"
+            onClose={() => setSuggestion(null)}
+            action={
+              <Button color="inherit" size="small" onClick={acceptSuggestion}>
+                Use this endpoint
+              </Button>
+            }
+          >
+            Found service <strong>{suggestion.serviceName}</strong> in namespace{' '}
+            <strong>{suggestion.namespace}</strong>:{' '}
+            <Box component="span" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
+              {suggestion.baseUrl}
+            </Box>
+            . Check that this is your cluster's Prometheus before using it.
+          </Alert>
+        )}
 
         {testResult && (
           <Typography
@@ -506,13 +556,14 @@ export default function MetricsEndpointConfig({ compact }: { compact?: boolean }
         <DialogContent>
           <Typography variant="body2" color="text.secondary" mb={2}>
             This will create or update a ConfigMap named <code>{CONFIGMAP_NAME}</code> in the
-            selected namespace. All plugin users on this cluster will use this endpoint.
+            selected namespace. All plugin users on this cluster will use this endpoint. The plugin
+            only reads it from these namespaces, in this order: {trustedNamespaces.join(', ')}.
           </Typography>
 
           <Autocomplete
             size="small"
             fullWidth
-            options={allNamespaces}
+            options={trustedNamespaces}
             value={cmNamespace || null}
             onChange={(_e, val) => setCmNamespace(val || '')}
             renderInput={params => <TextField {...params} label="Namespace" />}

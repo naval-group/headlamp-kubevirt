@@ -18,10 +18,16 @@ export interface GuestfsSettings {
   image: string; // ContainerDisk image for disk inspector VM
 }
 
+export interface CatalogSettings {
+  /** Only load custom catalog entries from the trusted config namespaces */
+  trustedNamespacesOnly: boolean;
+}
+
 export interface PluginSettings {
   customLabelColumns: LabelColumn[];
   forensic: ForensicSettings;
   guestfs: GuestfsSettings;
+  catalog: CatalogSettings;
 }
 
 export const defaultForensicSettings: ForensicSettings = {
@@ -35,10 +41,15 @@ export const defaultGuestfsSettings: GuestfsSettings = {
   image: '', // Empty = use INSPECTOR_IMAGE default (alpine-with-test-tooling)
 };
 
+export const defaultCatalogSettings: CatalogSettings = {
+  trustedNamespacesOnly: false,
+};
+
 const defaultSettings: PluginSettings = {
   customLabelColumns: [],
   forensic: { ...defaultForensicSettings },
   guestfs: { ...defaultGuestfsSettings },
+  catalog: { ...defaultCatalogSettings },
 };
 
 /**
@@ -121,6 +132,11 @@ function validateSettings(parsed: unknown): PluginSettings {
     };
   }
 
+  if (typeof raw.catalog === 'object' && raw.catalog !== null) {
+    const c = raw.catalog as Record<string, unknown>;
+    result.catalog = { trustedNamespacesOnly: c.trustedNamespacesOnly === true };
+  }
+
   return result;
 }
 
@@ -189,4 +205,12 @@ export function saveGuestfsSettings(guestfs: GuestfsSettings): void {
   const settings = getPluginSettings();
   settings.guestfs = guestfs;
   savePluginSettings(settings);
+}
+
+export function getCatalogSettings(): CatalogSettings {
+  return getPluginSettings().catalog;
+}
+
+export function saveCatalogSettings(catalog: CatalogSettings): void {
+  savePluginSettings({ ...getPluginSettings(), catalog });
 }

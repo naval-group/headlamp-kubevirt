@@ -16,7 +16,12 @@ import { useSnackbar } from 'notistack';
 import React, { useState } from 'react';
 import InfoTooltip from '../../components/common/InfoTooltip';
 import { MediatedDevice, PciDevice, PermittedHostDevices } from '../../types';
-import { isValidMdevSelector, isValidPciSelector, isValidResourceName } from '../../utils/sanitize';
+import {
+  isValidMdevSelector,
+  isValidPciSelector,
+  isValidResourceName,
+  safeError,
+} from '../../utils/sanitize';
 import { TOOLTIPS } from '../../utils/tooltips';
 
 // Generic device input section — used for both PCI and Mediated devices
@@ -198,8 +203,11 @@ const HostDevicesCard = React.memo(function HostDevicesCard({
         Object.keys(permittedHostDevices).length > 0 ? permittedHostDevices : undefined
       );
       enqueueSnackbar('Host devices configuration updated successfully', { variant: 'success' });
-    } catch {
-      enqueueSnackbar('Failed to update host devices configuration.', { variant: 'error' });
+    } catch (error: unknown) {
+      enqueueSnackbar(
+        `Failed to update host devices configuration: ${safeError(error, 'host-devices-update')}`,
+        { variant: 'error' }
+      );
     }
   };
 

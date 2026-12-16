@@ -3,6 +3,7 @@ import {
   FEATURE_GATE_CATEGORIES,
   isFeatureGateEnabledForVersion,
 } from '../kubevirt/Settings/FeatureGatesSection';
+import { isFinalApiError } from './apiErrors';
 import { currentCluster } from './currentCluster';
 
 const KNOWN_FEATURE_GATES = new Map(
@@ -60,7 +61,8 @@ export async function loadFeatureGates() {
       listeners.forEach(listener => listener());
       return;
     }
-    if (retryCount < MAX_RETRIES) {
+    // 403 (no access) will not change on retry either: fail open at once
+    if (!isFinalApiError(error) && retryCount < MAX_RETRIES) {
       retryCount++;
       console.debug(
         `Failed to load KubeVirt feature gates (attempt ${retryCount}/${MAX_RETRIES}), retrying in 5s`
@@ -68,7 +70,9 @@ export async function loadFeatureGates() {
       retryTimeoutId = setTimeout(loadFeatureGates, 5000);
     } else {
       console.warn(
-        'Failed to load KubeVirt feature gates after max retries, showing all sidebar entries'
+        isFinalApiError(error)
+          ? 'Cannot read the KubeVirt feature gates, showing all sidebar entries'
+          : 'Failed to load KubeVirt feature gates after max retries, showing all sidebar entries'
       );
       featureGatesLoaded = true;
       listeners.forEach(listener => listener());
