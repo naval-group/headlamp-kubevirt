@@ -885,7 +885,7 @@ export default function KubeVirtSettings() {
                           error={!!toolboxErr}
                           helperText={
                             toolboxErr ||
-                            'Container image with vol-qemu and Volatility3 for memory forensic analysis'
+                            'Container image with Volatility3 and vol-qemu (vol-qemu is in ghcr.io/genesary/kernel-isf-oci:tools)'
                           }
                           sx={{ mb: 2 }}
                         />

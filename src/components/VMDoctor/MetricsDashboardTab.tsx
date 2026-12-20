@@ -23,6 +23,7 @@ import {
 import { ChartTooltipProps, VMIData } from '../../types';
 import { useMetricsEndpoint } from '../../utils/metricsEndpoint';
 import { sanitizePromQL } from '../../utils/sanitize';
+import { getVCpuCount, memoryUsed } from '../../utils/vmMetrics';
 import VirtualMachine from '../VirtualMachines/VirtualMachine';
 
 interface MetricsDashboardTabProps {
@@ -34,7 +35,7 @@ interface MetricsDashboardTabProps {
 
 interface TimeSeriesPoint {
   time: string;
-  [key: string]: string | number;
+  [key: string]: string | number | null;
 }
 
 const CustomTooltip = ({ active, payload, label }: ChartTooltipProps) => {
@@ -46,7 +47,8 @@ const CustomTooltip = ({ active, payload, label }: ChartTooltipProps) => {
         </Typography>
         {payload.map((entry: ChartTooltipProps['payload'][number], idx: number) => (
           <Typography key={idx} variant="caption" display="block" sx={{ color: entry.color }}>
-            {entry.name}: {typeof entry.value === 'number' ? entry.value.toFixed(2) : entry.value}
+            {entry.name}:{' '}
+            {typeof entry.value === 'number' ? entry.value.toFixed(2) : entry.value ?? 'N/A'}
           </Typography>
         ))}
       </Box>
@@ -82,6 +84,10 @@ export default function MetricsDashboardTab({
     return value * (multipliers[unit] || 60);
   };
 
+  // vCPU count as a primitive: depending on the vmiData/vmItem objects restarted
+  // the effect (and all queries) on every VMI poll / VM watch event.
+  const vCpuCount = getVCpuCount(vmiData, vmItem ? { spec: vmItem.spec } : null);
+
   useEffect(() => {
     if (!vmName || !namespace) return;
     const safeVmName = sanitizePromQL(vmName);
@@ -102,19 +108,6 @@ export default function MetricsDashboardTab({
         const start = now - rangeSeconds;
         const step = Math.max(Math.floor(rangeSeconds / 60), 15);
 
-        // vCPU count
-        let vCpuCount = 1;
-        const currentTopology = vmiData?.status?.currentCPUTopology;
-        if (currentTopology) {
-          vCpuCount =
-            (currentTopology.sockets || 1) *
-            (currentTopology.cores || 1) *
-            (currentTopology.threads || 1);
-        } else {
-          const cpu = vmItem?.spec?.template?.spec?.domain?.cpu;
-          if (cpu) vCpuCount = (cpu.sockets || 1) * (cpu.cores || 1) * (cpu.threads || 1);
-        }
-
         const queryRange = async (query: string) => {
           const resp = await metricsEndpoint
             .request(
@@ -125,6 +118,7 @@ export default function MetricsDashboardTab({
             .catch(() => null);
           return resp?.data?.result?.[0]?.values || [];
         };
+        const noData = async (): Promise<Array<[number, string]>> => [];
 
         const formatTime = (ts: number) => new Date(ts * 1000).toLocaleTimeString();
 
@@ -146,9 +140,12 @@ export default function MetricsDashboardTab({
           netRxPktValues,
           netTxPktValues,
         ] = await Promise.all([
-          queryRange(
-            `sum(rate(kubevirt_vmi_vcpu_seconds_total{name="${safeVmName}",namespace="${safeNs}",state="running"}[5m])) / ${vCpuCount} * 100`
-          ),
+          // Unknown vCPU count: no CPU % rather than dividing by a guess.
+          vCpuCount
+            ? queryRange(
+                `sum(rate(kubevirt_vmi_vcpu_seconds_total{name="${safeVmName}",namespace="${safeNs}",state="running"}[5m])) / ${vCpuCount} * 100`
+              )
+            : noData(),
           queryRange(
             `kubevirt_vmi_memory_available_bytes{name="${safeVmName}",namespace="${safeNs}"} / (1024*1024*1024)`
           ),
@@ -236,7 +233,7 @@ export default function MetricsDashboardTab({
         setMemoryData(
           memDomainValues.map(([ts, v]: [number, string]) => ({
             time: formatTime(ts),
-            used: Math.max(0, parseFloat(v) - (memMap.get(ts) ?? 0)),
+            used: memoryUsed(parseFloat(v), memMap.get(ts)),
             total: parseFloat(v),
           }))
         );
@@ -273,15 +270,7 @@ export default function MetricsDashboardTab({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [
-    vmName,
-    namespace,
-    timeRange,
-    vmiData,
-    vmItem,
-    metricsEndpoint.available,
-    metricsEndpoint.baseUrl,
-  ]);
+  }, [vmName, namespace, timeRange, vCpuCount, metricsEndpoint.available, metricsEndpoint.baseUrl]);
 
   if (!metricsEndpoint.available && !loading) {
     return (
@@ -458,7 +447,9 @@ export default function MetricsDashboardTab({
                 </ResponsiveContainer>
               ) : (
                 <Typography variant="body2" color="text.secondary">
-                  No data
+                  {chart.title === 'CPU Usage' && !vCpuCount
+                    ? 'N/A (vCPU count unknown)'
+                    : 'No data'}
                 </Typography>
               )}
             </CardContent>

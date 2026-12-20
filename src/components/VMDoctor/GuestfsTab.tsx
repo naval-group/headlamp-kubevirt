@@ -56,6 +56,38 @@ function devLetter(i: number): string {
   return String.fromCharCode(98 + i); // 98 = 'b'
 }
 
+/**
+ * Random password for one inspector VM (crypto.getRandomValues, alphanumeric so
+ * it is safe inside the cloud-init YAML). Replaces the former fixed password.
+ */
+export function generateInspectorPassword(length = 20): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  // Reject bytes above the largest multiple of the alphabet size (no modulo bias)
+  const limit = 256 - (256 % alphabet.length);
+  let out = '';
+  const buf = new Uint8Array(length * 2);
+  while (out.length < length) {
+    crypto.getRandomValues(buf);
+    for (const b of buf) {
+      if (b < limit && out.length < length) out += alphabet[b % alphabet.length];
+    }
+  }
+  return out;
+}
+
+/**
+ * True when `vmi` is the plugin's disk inspector for `vmName`. The inspector
+ * name is predictable and truncated to 63 chars (VMs with a long common prefix
+ * share it), so an existing VMI is only adopted when its labels match.
+ */
+export function isOwnInspectorVMI(
+  vmi: { metadata?: { labels?: Record<string, string> } } | null | undefined,
+  vmName: string
+): boolean {
+  const labels = vmi?.metadata?.labels || {};
+  return labels.app === GUESTFS_LABEL && labels['kubevirt.io/vm'] === vmName;
+}
+
 // ── Command reference ──────────────────────────────────────────
 
 function getInspectorCommands(
@@ -231,6 +263,10 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
   const [showCmdRef, setShowCmdRef] = useState(false);
   const [rootPartition, setRootPartition] = useState('');
   const [copyVmScheduling, setCopyVmScheduling] = useState(false);
+  // Disks are attached read-only unless the user opts in (repairs)
+  const [writableDisks, setWritableDisks] = useState(false);
+  // Fallback root password of an inspector created in this session (never stored)
+  const [inspectorPassword, setInspectorPassword] = useState<string | null>(null);
   const [vmiItem, setVmiItem] = useState<InstanceType<typeof VirtualMachineInstance> | null>(null);
 
   const terminalRef = useRef<TerminalPanelHandle>(null);
@@ -440,22 +476,31 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
     }
 
     // Build disk and volume arrays for all selected PVCs
-    const diskSpecs: Array<{ name: string; disk?: { bus: string }; serial?: string }> = [
-      { name: 'boot', disk: { bus: 'virtio' } },
-    ];
+    const diskSpecs: Array<{
+      name: string;
+      disk?: { bus: string; readonly?: boolean };
+      serial?: string;
+    }> = [{ name: 'boot', disk: { bus: 'virtio' } }];
     const inspectorImage = getGuestfsSettings().image || INSPECTOR_IMAGE;
     const volumeSpecs: Array<{
       name: string;
       containerDisk?: { image: string };
-      persistentVolumeClaim?: { claimName: string };
+      persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
       cloudInitNoCloud?: { userData: string };
     }> = [{ name: 'boot', containerDisk: { image: inspectorImage } }];
 
     selectedDisks.forEach((pvcName, i) => {
       const diskName = `disk-${i}`;
       const serial = `DISK_${i}`;
-      diskSpecs.push({ name: diskName, disk: { bus: 'virtio' }, serial });
-      volumeSpecs.push({ name: diskName, persistentVolumeClaim: { claimName: pvcName } });
+      diskSpecs.push({
+        name: diskName,
+        disk: { bus: 'virtio', ...(writableDisks ? {} : { readonly: true }) },
+        serial,
+      });
+      volumeSpecs.push({
+        name: diskName,
+        persistentVolumeClaim: { claimName: pvcName, ...(writableDisks ? {} : { readOnly: true }) },
+      });
     });
 
     diskSpecs.push({ name: 'cloudinitdisk', disk: { bus: 'virtio' } });
@@ -481,9 +526,12 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
       })
       .join('\n');
 
+    // The serial/VNC consoles log in as root automatically; the password is only
+    // a fallback login and is random per inspector instead of a fixed value.
+    const password = generateInspectorPassword();
     const cloudInitUserData = [
       '#cloud-config',
-      'password: inspector',
+      `password: ${password}`,
       'chpasswd: { expire: false }',
       'ssh_pwauth: false',
       'runcmd:',
@@ -548,11 +596,30 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
       );
       setVmiName(name);
       setVmiStatus('pending');
+      setInspectorPassword(password);
       enqueueSnackbar('Inspector VM created, waiting for it to start...', { variant: 'info' });
       pollVMI(name);
     } catch (e: unknown) {
       const errObj = e as { status?: number; message?: string };
       if (errObj?.status === 409 || errObj?.message?.includes('already exists')) {
+        // Adopt the existing VMI only if it is this VM's inspector
+        let existing = null;
+        try {
+          existing = await ApiProxy.request(
+            `/apis/kubevirt.io/v1/namespaces/${encodeURIComponent(
+              namespace
+            )}/virtualmachineinstances/${encodeURIComponent(name)}`
+          );
+        } catch {
+          existing = null;
+        }
+        if (!isOwnInspectorVMI(existing, vmName)) {
+          const msg = `A VMI named ${name} already exists but is not the disk inspector for ${vmName}; not using it`;
+          enqueueSnackbar(msg, { variant: 'error' });
+          setVmiStatus('failed');
+          setVmiDetail('Name conflict with another VMI');
+          return;
+        }
         setVmiName(name);
         setVmiStatus('pending');
         pollVMI(name);
@@ -604,6 +671,7 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
           setVmiName(null);
           setVmiStatus('idle');
           setVmiDetail('');
+          setInspectorPassword(null);
           enqueueSnackbar('Inspector VM deleted', { variant: 'success' });
         }
       }, 2000);
@@ -757,6 +825,20 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
             </IconButton>
           </Tooltip>
         </Box>
+
+        {inspectorPassword && (
+          <Alert
+            severity="info"
+            sx={{ py: 0, flexShrink: 0 }}
+            onClose={() => setInspectorPassword(null)}
+          >
+            The console logs in as root automatically. Fallback root password for this inspector
+            (shown only here, not stored):{' '}
+            <Box component="code" sx={{ fontFamily: 'monospace', userSelect: 'all' }}>
+              {inspectorPassword}
+            </Box>
+          </Alert>
+        )}
 
         {/* Console + command sidebar */}
         <Box sx={{ flex: 1, minHeight: 0, display: 'flex', gap: 1.5 }}>
@@ -1271,6 +1353,25 @@ export default function GuestfsTab({ vmName, namespace, vmItem }: GuestfsTabProp
                   <Tooltip title="nodeSelector, tolerations, affinity" arrow>
                     <Typography variant="body2" color="text.secondary" sx={{ cursor: 'help' }}>
                       Copy VM scheduling
+                    </Typography>
+                  </Tooltip>
+                }
+              />
+              <FormControlLabel
+                control={
+                  <Switch
+                    checked={writableDisks}
+                    onChange={e => setWritableDisks(e.target.checked)}
+                    size="small"
+                  />
+                }
+                label={
+                  <Tooltip
+                    title="Off: disks are attached read-only (safe; to mount a filesystem that was not cleanly unmounted use -o ro,noload for ext4 or -o ro,norecovery for xfs). On: needed for repairs (Mount RW, chroot changes)."
+                    arrow
+                  >
+                    <Typography variant="body2" color="text.secondary" sx={{ cursor: 'help' }}>
+                      Writable disks
                     </Typography>
                   </Tooltip>
                 }
