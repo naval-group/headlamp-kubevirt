@@ -1,7 +1,6 @@
 import { Icon } from '@iconify/react';
 import { ApiProxy } from '@kinvolk/headlamp-plugin/lib';
 import {
-  Autocomplete,
   Button,
   CircularProgress,
   Dialog,
@@ -14,6 +13,7 @@ import {
 import { useSnackbar } from 'notistack';
 import { useEffect, useState } from 'react';
 import { safeError } from '../../utils/sanitize';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 
 interface SaveAsTemplateDialogProps {
   open: boolean;
@@ -31,7 +31,6 @@ export default function SaveAsTemplateDialog({
   const { enqueueSnackbar } = useSnackbar();
   const [templateName, setTemplateName] = useState('');
   const [targetNamespace, setTargetNamespace] = useState('');
-  const [allNamespaces, setAllNamespaces] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
 
   useEffect(() => {
@@ -39,11 +38,6 @@ export default function SaveAsTemplateDialog({
       setTemplateName(`${vmName}-template`);
       setTargetNamespace(namespace);
       setCreating(false);
-      ApiProxy.request('/api/v1/namespaces')
-        .then((resp: { items?: Array<{ metadata: { name: string } }> }) => {
-          setAllNamespaces((resp?.items?.map(ns => ns.metadata.name) || []).sort());
-        })
-        .catch(() => {});
     }
   }, [open, vmName, namespace]);
 
@@ -112,19 +106,12 @@ export default function SaveAsTemplateDialog({
           InputLabelProps={{ shrink: true }}
           sx={{ mb: 2 }}
         />
-        <Autocomplete
+        <NamespaceAutocomplete
           size="small"
-          fullWidth
-          options={allNamespaces}
-          value={targetNamespace || null}
-          onChange={(_e, val) => setTargetNamespace(val || namespace)}
-          renderInput={params => (
-            <TextField
-              {...params}
-              label="Target Namespace"
-              helperText="Namespace where the template will be created. Can differ from the source VM namespace."
-            />
-          )}
+          label="Target Namespace"
+          value={targetNamespace}
+          onChange={ns => setTargetNamespace(ns || namespace)}
+          helperText="Namespace where the template will be created. Can differ from the source VM namespace."
         />
       </DialogContent>
       <DialogActions>

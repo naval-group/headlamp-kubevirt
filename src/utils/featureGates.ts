@@ -15,6 +15,8 @@ const KNOWN_FEATURE_GATES = new Map(
 let featureGates: string[] = [];
 let disabledFeatureGates: string[] = [];
 let kubeVirtVersion: string | null = null;
+/** Network binding plugins registered in the KubeVirt CR (spec.configuration.network.binding). */
+let networkBindingPlugins: string[] = [];
 let featureGatesLoaded = false;
 let listeners: Array<() => void> = [];
 let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -43,6 +45,9 @@ export async function loadFeatureGates() {
       const developerConfiguration = kubeVirt?.spec?.configuration?.developerConfiguration;
       featureGates = developerConfiguration?.featureGates || [];
       disabledFeatureGates = developerConfiguration?.disabledFeatureGates || [];
+      networkBindingPlugins = Object.keys(
+        kubeVirt?.spec?.configuration?.network?.binding || {}
+      ).sort();
       kubeVirtVersion =
         kubeVirt?.status?.observedKubeVirtVersion ||
         kubeVirt?.status?.targetKubeVirtVersion ||
@@ -86,6 +91,7 @@ export function reloadFeatureGatesIfClusterChanged(): void {
   if (gatesCluster === cluster) return;
   featureGates = [];
   disabledFeatureGates = [];
+  networkBindingPlugins = [];
   kubeVirtVersion = null;
   featureGatesLoaded = false;
   retryCount = 0;
@@ -110,6 +116,17 @@ export function cancelFeatureGateRetry() {
 // Get current feature gates
 export function getFeatureGates(): string[] {
   return featureGates;
+}
+
+/** Names of the network binding plugins registered in the KubeVirt CR (e.g. "ovs"). */
+export function getNetworkBindingPlugins(): string[] {
+  return networkBindingPlugins;
+}
+
+/** Set the registered network binding plugins (tests, or after editing the KubeVirt CR). */
+export function setNetworkBindingPlugins(names: string[]): void {
+  networkBindingPlugins = [...names].sort();
+  listeners.forEach(listener => listener());
 }
 
 // Check if feature gates are loaded

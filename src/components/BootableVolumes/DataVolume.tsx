@@ -54,13 +54,21 @@ export default class DataVolume extends KubeObject {
   }
 
   // Get storage size
+  /**
+   * Size requested when the DataVolume was created. CDI never changes it: a disk expanded later
+   * keeps this value here, and its current size is its PVC's (same name and namespace).
+   */
   getSize(): string {
-    return this.spec?.storage?.resources?.requests?.storage || '-';
+    return (
+      this.spec?.storage?.resources?.requests?.storage ||
+      this.spec?.pvc?.resources?.requests?.storage ||
+      '-'
+    );
   }
 
   // Get storage class
   getStorageClass(): string {
-    return this.spec?.storage?.storageClassName || '-';
+    return this.spec?.storage?.storageClassName || this.spec?.pvc?.storageClassName || '-';
   }
 
   // Get content type

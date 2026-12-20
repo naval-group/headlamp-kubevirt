@@ -18,6 +18,7 @@ import { TOOLTIPS } from '../../utils/tooltips';
 import FormSection from '../common/FormSection';
 import InfoTooltip from '../common/InfoTooltip';
 import MandatoryTextField, { mandatoryFieldSx } from '../common/MandatoryTextField';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type KubeResourceBuilder = Record<string, any>;
@@ -79,7 +80,6 @@ export default function VMExportForm({
   const sourceName = resource.spec?.source?.name || '';
   const ttlDuration = resource.spec?.ttlDuration || '1h';
 
-  const [namespaces, setNamespaces] = useState<string[]>(['default']);
   const [sourceItems, setSourceItems] = useState<string[]>([]);
   const [ttlMode, setTtlMode] = useState<string>(
     TTL_PRESETS.some(p => p.value === ttlDuration && p.value !== 'custom') ? ttlDuration : 'custom'
@@ -89,15 +89,6 @@ export default function VMExportForm({
   );
 
   const { updateMetadata } = useResourceEditor(resource, onChange);
-
-  // Fetch namespaces
-  React.useEffect(() => {
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        setNamespaces(response?.items?.map(ns => ns.metadata.name) || ['default']);
-      })
-      .catch(() => {});
-  }, []);
 
   // Fetch source items when namespace or kind changes
   React.useEffect(() => {
@@ -147,25 +138,16 @@ export default function VMExportForm({
           disabled={editMode}
           sx={{ mb: 2 }}
         />
-        <Autocomplete
-          fullWidth
-          options={namespaces}
+        <NamespaceAutocomplete
           value={namespace}
-          onChange={(_, v) => updateMetadata('namespace', v || 'default')}
+          onChange={ns => updateMetadata('namespace', ns || 'default')}
           disabled={editMode}
-          renderInput={params => (
-            <TextField
-              {...params}
-              label="Namespace"
-              required
-              helperText={
-                showErrors && !namespace
-                  ? 'Namespace is required'
-                  : 'Namespace of the source resource'
-              }
-              sx={showErrors && !namespace ? mandatoryFieldSx : undefined}
-            />
-          )}
+          required
+          error={showErrors && !namespace}
+          helperText={
+            showErrors && !namespace ? 'Namespace is required' : 'Namespace of the source resource'
+          }
+          textFieldSx={showErrors && !namespace ? mandatoryFieldSx : undefined}
         />
       </FormSection>
 
