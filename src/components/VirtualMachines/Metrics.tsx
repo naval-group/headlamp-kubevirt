@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { ChartTooltipProps, VMIData } from '../../types';
 import { useMetricsEndpoint } from '../../utils/metricsEndpoint';
+import { getVCpuCount, memoryUsed } from '../../utils/vmMetrics';
 import MetricsEndpointConfig from '../common/MetricsEndpointConfig';
 import VirtualMachine from './VirtualMachine';
 
@@ -34,7 +35,7 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
   // Time series data for graphs
   const [cpuTimeSeries, setCpuTimeSeries] = useState<TimeSeriesData[]>([]);
   const [memoryTimeSeries, setMemoryTimeSeries] = useState<
-    Array<{ time: string; used: number; total: number }>
+    Array<{ time: string; used: number | null; total: number }>
   >([]);
   const [networkTimeSeries, setNetworkTimeSeries] = useState<
     Array<{ time: string; rx: number; tx: number }>
@@ -45,7 +46,10 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
 
   // Current values for display
   const [cpuCurrent, setCpuCurrent] = useState<{ usage: number; total: number } | null>(null);
-  const [memoryCurrent, setMemoryCurrent] = useState<{ used: number; total: number } | null>(null);
+  const [memoryCurrent, setMemoryCurrent] = useState<{
+    used: number | null;
+    total: number;
+  } | null>(null);
   const [networkCurrent, setNetworkCurrent] = useState<{ rx: number; tx: number } | null>(null);
   const [storageCurrent, setStorageCurrent] = useState<{ read: number; write: number } | null>(
     null
@@ -59,6 +63,9 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
     return value * (multipliers[unit] || 60);
   };
 
+  // vCPU count as a primitive, so VMI/VM polling does not restart the fetch loop.
+  const vCpuCount = getVCpuCount(vmiData, vmItem ? { spec: vmItem.spec } : null);
+
   useEffect(() => {
     const fetchMetrics = async () => {
       try {
@@ -71,54 +78,36 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
         const start = now - rangeSeconds;
         const step = Math.max(Math.floor(rangeSeconds / 60), 15); // Max 60 data points, min 15s step
 
-        // Calculate total vCPUs from topology
-        let vCpuCount = 1;
-        const vmiStatus = vmiData?.status as Record<string, unknown> | undefined;
-        const currentCPUTopology = vmiStatus?.currentCPUTopology as
-          | { sockets: number; cores: number; threads: number }
-          | undefined;
-        if (currentCPUTopology) {
-          vCpuCount =
-            (currentCPUTopology.sockets || 1) *
-            (currentCPUTopology.cores || 1) *
-            (currentCPUTopology.threads || 1);
-        } else {
-          const vmSpec = vmItem?.spec as Record<string, unknown> | undefined;
-          const vmTemplate = vmSpec?.template as Record<string, unknown> | undefined;
-          const vmTemplateSpec = vmTemplate?.spec as Record<string, unknown> | undefined;
-          const vmDomain = vmTemplateSpec?.domain as Record<string, unknown> | undefined;
-          const cpu = vmDomain?.cpu as
-            | { sockets?: number; cores?: number; threads?: number }
-            | undefined;
-          if (cpu) {
-            vCpuCount = (cpu.sockets || 1) * (cpu.cores || 1) * (cpu.threads || 1);
-          }
-        }
-
         // Fetch CPU time series — sum per-vCPU running time, normalize to total %
         // vcpu_seconds_total is closer to guest-visible CPU than cpu_usage_seconds_total
-        // (which includes QEMU emulation overhead)
-        const cpuQuery = `sum(rate(kubevirt_vmi_vcpu_seconds_total{name="${vmName}",namespace="${namespace}",state="running"}[5m])) / ${vCpuCount} * 100`;
-        const cpuRangeResp = await metricsEndpoint
-          .request(
-            `${promBaseUrl}/api/v1/query_range?query=${encodeURIComponent(
-              cpuQuery
-            )}&start=${start}&end=${now}&step=${step}`
-          )
-          .catch(() => null);
+        // (which includes QEMU emulation overhead). Skipped when the vCPU count is
+        // unknown: dividing by a guessed count would show up to N×100%.
+        if (vCpuCount) {
+          const cpuQuery = `sum(rate(kubevirt_vmi_vcpu_seconds_total{name="${vmName}",namespace="${namespace}",state="running"}[5m])) / ${vCpuCount} * 100`;
+          const cpuRangeResp = await metricsEndpoint
+            .request(
+              `${promBaseUrl}/api/v1/query_range?query=${encodeURIComponent(
+                cpuQuery
+              )}&start=${start}&end=${now}&step=${step}`
+            )
+            .catch(() => null);
 
-        if (cpuRangeResp?.data?.result?.[0]) {
-          const values = cpuRangeResp.data.result[0].values || [];
-          const formatted = values.map(([timestamp, value]: [number, string]) => ({
-            time: new Date(timestamp * 1000).toLocaleTimeString(),
-            value: parseFloat(value),
-          }));
-          setCpuTimeSeries(formatted);
+          if (cpuRangeResp?.data?.result?.[0]) {
+            const values = cpuRangeResp.data.result[0].values || [];
+            const formatted = values.map(([timestamp, value]: [number, string]) => ({
+              time: new Date(timestamp * 1000).toLocaleTimeString(),
+              value: parseFloat(value),
+            }));
+            setCpuTimeSeries(formatted);
 
-          if (formatted.length > 0) {
-            const lastValue = formatted[formatted.length - 1].value;
-            setCpuCurrent({ usage: lastValue, total: vCpuCount });
+            if (formatted.length > 0) {
+              const lastValue = formatted[formatted.length - 1].value;
+              setCpuCurrent({ usage: lastValue, total: vCpuCount });
+            }
           }
+        } else {
+          setCpuTimeSeries([]);
+          setCpuCurrent(null);
         }
 
         // Fetch Memory time series — available_bytes is total guest-visible RAM,
@@ -144,9 +133,10 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
             .catch(() => null),
         ]);
 
-        if (memDomainResp?.data?.result?.[0] && memAvailResp?.data?.result?.[0]) {
+        if (memDomainResp?.data?.result?.[0]) {
           const domainValues = memDomainResp.data.result[0].values || [];
-          const availValues = memAvailResp.data.result[0].values || [];
+          // Missing usable_bytes (no guest stats) → "used" is unknown, not 100%.
+          const availValues = memAvailResp?.data?.result?.[0]?.values || [];
 
           // Build a map of timestamp -> available for quick lookup
           const availMap = new Map<number, number>();
@@ -156,10 +146,9 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
 
           const formatted = domainValues.map(([timestamp, domainValue]: [number, string]) => {
             const domain = parseFloat(domainValue);
-            const avail = availMap.get(timestamp) ?? 0;
             return {
               time: new Date(timestamp * 1000).toLocaleTimeString(),
-              used: Math.max(0, domain - avail),
+              used: memoryUsed(domain, availMap.get(timestamp)),
               total: domain,
             };
           });
@@ -256,7 +245,7 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
     fetchMetrics();
     const interval = setInterval(fetchMetrics, 30000); // Refresh every 30s
     return () => clearInterval(interval);
-  }, [vmName, namespace, timeRange, metricsEndpoint.available, metricsEndpoint.baseUrl]);
+  }, [vmName, namespace, timeRange, vCpuCount, metricsEndpoint.available, metricsEndpoint.baseUrl]);
 
   if (!metricsEndpoint.available) {
     return (
@@ -319,7 +308,7 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
               </Typography>
             ) : (
               <Typography variant="body2" color="text.secondary" mb={2}>
-                No data
+                {vCpuCount ? 'No data' : 'N/A (vCPU count unknown)'}
               </Typography>
             )}
             {cpuTimeSeries.length > 0 ? (
@@ -360,8 +349,17 @@ export default function VMMetrics({ vmName, namespace, vmiData, vmItem }: Metric
             </Typography>
             {memoryCurrent ? (
               <Typography variant="body2" color="text.secondary" mb={2}>
-                Current: {memoryCurrent.used.toFixed(1)} GiB / {memoryCurrent.total.toFixed(1)} GiB
-                ({((memoryCurrent.used / memoryCurrent.total) * 100).toFixed(1)}%)
+                {memoryCurrent.used === null ? (
+                  <>
+                    Current: used N/A (guest memory stats unavailable) /{' '}
+                    {memoryCurrent.total.toFixed(1)} GiB
+                  </>
+                ) : (
+                  <>
+                    Current: {memoryCurrent.used.toFixed(1)} GiB / {memoryCurrent.total.toFixed(1)}{' '}
+                    GiB ({((memoryCurrent.used / memoryCurrent.total) * 100).toFixed(1)}%)
+                  </>
+                )}
               </Typography>
             ) : (
               <Typography variant="body2" color="text.secondary" mb={2}>

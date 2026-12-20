@@ -1,4 +1,9 @@
-import { areFeatureGatesReliable, isFeatureGateEnabled, updateFeatureGates } from './featureGates';
+import {
+  areFeatureGatesReliable,
+  isFeatureGateEnabled,
+  memoryDumpGates,
+  updateFeatureGates,
+} from './featureGates';
 
 vi.mock('@kinvolk/headlamp-plugin/lib', () => ({
   ApiProxy: { request: vi.fn() },
@@ -55,5 +60,36 @@ describe('areFeatureGatesReliable', () => {
   it('is unreliable when the version is unknown (CR unreadable/empty)', () => {
     updateFeatureGates([], [], null);
     expect(areFeatureGatesReliable()).toBe(false);
+  });
+});
+
+describe('memoryDumpGates', () => {
+  afterEach(() => updateFeatureGates([], [], null));
+
+  it('1.10+: UtilityVolumes, on by default (Beta) unless disabled', () => {
+    updateFeatureGates(['DeclarativeHotplugVolumes'], [], 'v1.10.0');
+    expect(memoryDumpGates()).toEqual({ enabled: true, gates: ['UtilityVolumes'] });
+    updateFeatureGates(['HotplugVolumes'], ['UtilityVolumes'], 'v1.10.0');
+    expect(memoryDumpGates().enabled).toBe(false);
+  });
+
+  it('1.6-1.9: DeclarativeHotplugVolumes or HotplugVolumes', () => {
+    updateFeatureGates(['DeclarativeHotplugVolumes'], [], 'v1.8.2');
+    expect(memoryDumpGates().enabled).toBe(true);
+    updateFeatureGates(['HotplugVolumes'], [], 'v1.7.0');
+    expect(memoryDumpGates().enabled).toBe(true);
+    updateFeatureGates([], [], 'v1.8.2');
+    expect(memoryDumpGates()).toEqual({
+      enabled: false,
+      gates: ['DeclarativeHotplugVolumes', 'HotplugVolumes'],
+    });
+    // Beta from 1.9: on by default
+    updateFeatureGates([], [], 'v1.9.1');
+    expect(memoryDumpGates().enabled).toBe(true);
+  });
+
+  it('before 1.6: HotplugVolumes only', () => {
+    updateFeatureGates(['DeclarativeHotplugVolumes'], [], 'v1.5.2');
+    expect(memoryDumpGates()).toEqual({ enabled: false, gates: ['HotplugVolumes'] });
   });
 });
