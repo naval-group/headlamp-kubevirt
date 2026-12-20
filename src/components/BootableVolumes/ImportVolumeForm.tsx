@@ -28,6 +28,7 @@ import useResourceEditor from '../../hooks/useResourceEditor';
 import { KubeListResponse } from '../../types';
 import FormSection from '../common/FormSection';
 import MandatoryTextField, { mandatoryFieldSx } from '../common/MandatoryTextField';
+import NamespaceAutocomplete from '../common/NamespaceAutocomplete';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type KubeResourceBuilder = Record<string, any>;
@@ -95,7 +96,6 @@ export default function ImportVolumeForm({
   const s3SecretRef = resource.spec?.source?.s3?.secretRef || '';
 
   // Fetch available resources
-  const [namespaces, setNamespaces] = useState<string[]>(['default']);
   const [storageClasses, setStorageClasses] = useState<string[]>([]);
   const [pvcs, setPvcs] = useState<string[]>([]);
   const [snapshots, setSnapshots] = useState<string[]>([]);
@@ -103,14 +103,6 @@ export default function ImportVolumeForm({
 
   React.useEffect(() => {
     let cancelled = false;
-
-    ApiProxy.request('/api/v1/namespaces')
-      .then((response: KubeListResponse<KubeNamedItem>) => {
-        if (cancelled) return;
-        const nsList = response?.items?.map(ns => ns.metadata.name) || ['default'];
-        setNamespaces(nsList);
-      })
-      .catch(err => !cancelled && console.error('Failed to fetch namespaces:', err));
 
     ApiProxy.request('/apis/storage.k8s.io/v1/storageclasses')
       .then((response: KubeListResponse<KubeNamedItem>) => {
@@ -268,6 +260,13 @@ export default function ImportVolumeForm({
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      {editMode && (
+        <Alert severity="info">
+          CDI does not allow changing a DataVolume once it exists: only its labels and annotations
+          can be edited. To grow the disk, use Expand on the DataVolume page (or Expand disk in the
+          VM editor), which grows its PVC.
+        </Alert>
+      )}
       {/* Name and Namespace */}
       <FormSection icon="mdi:information-outline" title="Basic Information" color="other" noGrid>
         <MandatoryTextField
@@ -281,27 +280,21 @@ export default function ImportVolumeForm({
           sx={{ mb: 2 }}
         />
 
-        <Autocomplete
-          fullWidth
-          options={namespaces}
+        <NamespaceAutocomplete
           value={namespace}
-          onChange={(_, newValue) => updateMetadata('namespace', newValue || 'default')}
+          onChange={ns => updateMetadata('namespace', ns || 'default')}
           disabled={editMode}
-          renderInput={params => (
-            <TextField
-              {...params}
-              label="Namespace"
-              required
-              helperText={
-                showErrors && !namespace
-                  ? 'Namespace is required'
-                  : editMode
-                  ? 'Namespace cannot be changed'
-                  : 'Namespace for the DataVolume'
-              }
-              sx={showErrors && !namespace ? mandatoryFieldSx : undefined}
-            />
-          )}
+          required
+          error={showErrors && !namespace}
+          helperText={
+            showErrors && !namespace
+              ? 'Namespace is required'
+              : editMode
+              ? 'Namespace cannot be changed'
+              : 'Namespace for the DataVolume'
+          }
+          textFieldSx={showErrors && !namespace ? mandatoryFieldSx : undefined}
+          sx={{ mb: 2 }}
         />
       </FormSection>
 
@@ -471,14 +464,11 @@ export default function ImportVolumeForm({
               Clone an existing PVC to create a new volume.
             </Typography>
 
-            <Autocomplete
-              fullWidth
-              options={namespaces}
+            <NamespaceAutocomplete
+              label="Source Namespace"
+              required
               value={pvcNamespace}
-              onChange={(_, newValue) =>
-                updateSource('pvc', { name: pvcName, namespace: newValue || namespace })
-              }
-              renderInput={params => <TextField {...params} label="Source Namespace" required />}
+              onChange={ns => updateSource('pvc', { name: pvcName, namespace: ns || namespace })}
               sx={{ mb: 2 }}
             />
 
@@ -502,14 +492,13 @@ export default function ImportVolumeForm({
               Restore from an existing VolumeSnapshot.
             </Typography>
 
-            <Autocomplete
-              fullWidth
-              options={namespaces}
+            <NamespaceAutocomplete
+              label="Source Namespace"
+              required
               value={snapshotNamespace}
-              onChange={(_, newValue) =>
-                updateSource('snapshot', { name: snapshotName, namespace: newValue || namespace })
+              onChange={ns =>
+                updateSource('snapshot', { name: snapshotName, namespace: ns || namespace })
               }
-              renderInput={params => <TextField {...params} label="Source Namespace" required />}
               sx={{ mb: 2 }}
             />
 
@@ -623,9 +612,15 @@ export default function ImportVolumeForm({
             onChange={e => updateStorageSize(e.target.value, storageSizeUnit)}
             inputProps={{ min: 1, type: 'number' }}
             showErrors={showErrors}
-            helperText="Storage size for the volume"
+            disabled={editMode}
+            helperText={
+              editMode
+                ? 'Size it was created with. Expand the disk on the DataVolume page (grows its PVC)'
+                : 'Storage size for the volume'
+            }
           />
           <Select
+            disabled={editMode}
             value={storageSizeUnit}
             onChange={e => updateStorageSize(storageSizeValue, e.target.value as 'Mi' | 'Gi')}
             sx={{ minWidth: 80 }}

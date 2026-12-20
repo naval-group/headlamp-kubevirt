@@ -106,6 +106,8 @@ export const TOOLTIPS = {
 
   // ─── Cloud-Init ────────────────────────────────────────────────────
 
+  userDataNone:
+    'No cloud-init or Ignition disk. Use this for VMs installed from an ISO (e.g. Windows) or images without cloud-init.',
   cloudInitNoCloud:
     'Standard cloud-init datasource. Passes user-data (scripts, SSH keys) and network config via a virtual config drive. Works with most cloud images.',
   cloudInitConfigDrive:
