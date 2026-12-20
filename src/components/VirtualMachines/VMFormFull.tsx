@@ -252,6 +252,8 @@ export default function VMFormFull({
   // Filter cluster-provided instance types
   const clusterInstanceTypes = instanceTypes?.filter(it => it.isClusterProvided()) || [];
   const kvConfig = kubeVirtConfigs?.[0];
+  // Cluster-wide default for VMs that set no evictionStrategy (KubeVirt CR); unset = None
+  const clusterEvictionStrategy: string = kvConfig?.spec?.configuration?.evictionStrategy || 'None';
   const vmArchitecture =
     resource.spec?.template?.spec?.architecture || kvConfig?.getDefaultArchitecture() || '';
 
@@ -787,7 +789,7 @@ export default function VMFormFull({
     setCurrentAffinityRules(rules);
   }, [resource.spec?.template?.spec?.affinity]);
 
-  const enableLiveMigrate = resource.spec?.template?.spec?.evictionStrategy === 'LiveMigrate';
+  const evictionStrategy: string = resource.spec?.template?.spec?.evictionStrategy || '';
 
   // Parse advanced details (Virtual Hardware + User Data)
   const architecture =
@@ -2593,8 +2595,8 @@ export default function VMFormFull({
     updateTemplateSpec({ affinity });
   };
 
-  const handleEvictionStrategyChange = (enabled: boolean) => {
-    updateTemplateSpec({ evictionStrategy: enabled ? 'LiveMigrate' : undefined });
+  const handleEvictionStrategyChange = (strategy: string) => {
+    updateTemplateSpec({ evictionStrategy: strategy || undefined });
   };
 
   // Advanced Details handlers
@@ -5785,25 +5787,26 @@ export default function VMFormFull({
           <Divider sx={{ my: 3 }} />
 
           {/* Eviction Strategy */}
-          <Typography variant="subtitle2" sx={{ mb: 2 }}>
-            Eviction Strategy
+          <Typography variant="subtitle2" sx={{ mb: 1 }}>
+            Eviction Strategy <InfoTooltip text={TOOLTIPS.evictionStrategy} />
           </Typography>
-          <FormControlLabel
-            control={
-              <Checkbox
-                checked={enableLiveMigrate}
-                onChange={e => handleEvictionStrategyChange(e.target.checked)}
-              />
-            }
-            label={
-              <>
-                Enable Live Migration on eviction <InfoTooltip text={TOOLTIPS.evictionStrategy} />
-              </>
-            }
-            sx={{ mb: 2 }}
-          />
-          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', ml: 4 }}>
-            When enabled, VMs will be live migrated to another node instead of being terminated
+          <FormControl fullWidth size="small" sx={{ mb: 1 }}>
+            <Select
+              value={evictionStrategy}
+              displayEmpty
+              onChange={e => handleEvictionStrategyChange(e.target.value as string)}
+              inputProps={{ 'aria-label': 'Eviction strategy' }}
+            >
+              <MenuItem value="">Cluster default ({clusterEvictionStrategy})</MenuItem>
+              <MenuItem value="LiveMigrate">LiveMigrate</MenuItem>
+              <MenuItem value="LiveMigrateIfPossible">LiveMigrateIfPossible</MenuItem>
+              <MenuItem value="External">External</MenuItem>
+              <MenuItem value="None">None</MenuItem>
+            </Select>
+          </FormControl>
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+            What happens when the node is drained: LiveMigrate moves the VM (and blocks the drain if
+            it cannot), LiveMigrateIfPossible moves it or else shuts it down, None shuts it down.
           </Typography>
         </AccordionDetails>
       </Accordion>
