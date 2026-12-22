@@ -16,7 +16,11 @@ import {
 import { useSnackbar } from 'notistack';
 import { useEffect, useMemo, useState } from 'react';
 import { safeError } from '../../utils/sanitize';
-import { processTemplateObject, substituteParams } from '../../utils/templateUtils';
+import {
+  processTemplateObject,
+  substituteParams,
+  templateTargetNamespace,
+} from '../../utils/templateUtils';
 import VirtualMachineTemplate from './VirtualMachineTemplate';
 
 /** Namespace names are RFC 1123 labels. */
@@ -36,7 +40,6 @@ export default function ProcessTemplateDialog({
   const { enqueueSnackbar } = useSnackbar();
   const params = template.getParameters();
   const [values, setValues] = useState<Record<string, string>>({});
-  const [namespace, setNamespace] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
 
@@ -48,17 +51,33 @@ export default function ProcessTemplateDialog({
         if (p.value) defaults[p.name] = p.value;
       });
       setValues(defaults);
-      setNamespace(template.getNamespace() || '');
       setCreating(false);
       setError('');
     }
   }, [open]);
 
+  // The VM goes to the namespace in the template's VM (after parameter substitution), else the
+  // template's own. The user only chooses it when the template takes it from a parameter.
+  const target = useMemo(
+    () =>
+      templateTargetNamespace(
+        template.getVirtualMachineSpec(),
+        params,
+        values,
+        template.getNamespace() || ''
+      ),
+    [template, params, values]
+  );
+  const namespace = target.namespace;
   const namespaceValid = namespace.length <= 63 && NAMESPACE_RE.test(namespace);
 
   const handleCreate = async () => {
     if (!namespaceValid) {
-      setError('Enter a valid target namespace');
+      setError(
+        target.parameters.length
+          ? `"${namespace}" is not a valid namespace: check ${target.parameters.join(', ')}`
+          : `"${namespace}" is not a valid namespace`
+      );
       return;
     }
     // Validate required parameters
@@ -86,8 +105,7 @@ export default function ProcessTemplateDialog({
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const vmResource: Record<string, any> = processTemplateObject(vmSpec, params, values);
 
-      // The VM is created in the namespace chosen in the dialog (defaults to the
-      // template's namespace), whatever namespace the stored VM spec carries.
+      // The namespace worked out above (the template's VM, else the template's namespace)
       if (!vmResource.metadata) vmResource.metadata = {};
       vmResource.metadata.namespace = namespace;
 
@@ -139,20 +157,10 @@ export default function ProcessTemplateDialog({
           )}
         </Typography>
 
-        <TextField
-          label="Target Namespace"
-          value={namespace}
-          onChange={e => setNamespace(e.target.value.trim())}
-          error={!namespaceValid}
-          helperText={
-            namespaceValid
-              ? 'Namespace where the VM will be created'
-              : 'Lowercase letters, digits and "-", max 63 characters'
-          }
-          size="small"
-          fullWidth
-          sx={{ mt: 1, mb: 2 }}
-        />
+        <Typography variant="body2" mb={2}>
+          The VM will be created in namespace <strong>{namespace || '-'}</strong>
+          {target.parameters.length > 0 && <> (from {target.parameters.join(', ')})</>}.
+        </Typography>
 
         {params.length === 0 ? (
           <Alert severity="info">This template has no parameters.</Alert>
